@@ -1,0 +1,407 @@
+# Template: install.sh writes it to lazygit's config folder with @HOME@ replaced by your home.
+# Edit this file, then run ./install.sh again.
+# Come straight back from full-screen commands (the review chat) without 'press enter'.
+promptToReturnFromSubprocess: false
+
+# Tokyo Night (night) colors, from tokyonight.nvim extras/lazygit
+gui:
+  nerdFontsVersion: "3"
+  theme:
+    activeBorderColor:
+      - "#ff9e64"
+      - "bold"
+    inactiveBorderColor:
+      - "#27a1b9"
+    searchingActiveBorderColor:
+      - "#ff9e64"
+      - "bold"
+    optionsTextColor:
+      - "#7aa2f7"
+    selectedLineBgColor:
+      - "#283457"
+    cherryPickedCommitFgColor:
+      - "#7aa2f7"
+    cherryPickedCommitBgColor:
+      - "#bb9af7"
+    markedBaseCommitFgColor:
+      - "#7aa2f7"
+    markedBaseCommitBgColor:
+      - "#e0af68"
+    unstagedChangesColor:
+      - "#db4b4b"
+    defaultFgColor:
+      - "#c0caf5"
+
+# Diff views. | cycles forward, \ backward, through this list (it wraps around):
+#   diff (delta)  -|->  new version  -|->  side-by-side  -|->  original version  -|->  diff
+# So from the diff: | = full NEW file, \ = full ORIGINAL file; press the other key to come back.
+# version-view.py (next to this file) prints the whole file, highlighted by bat.
+git:
+  diffRenderers:
+    - name: "diff"
+      command: "delta --config @HOME@/.config/delta/tokyonight.gitconfig --{{colorScheme}} --paging=never --line-numbers"
+    - name: "new version"
+      command: "python3 '@HOME@/.config/lazygit-review/version-view.py' new {{width}}"
+    - name: "diff side-by-side"
+      command: "delta --config @HOME@/.config/delta/tokyonight.gitconfig --{{colorScheme}} --paging=never --side-by-side --line-numbers --width={{width}}"
+    - name: "original version"
+      command: "python3 '@HOME@/.config/lazygit-review/version-view.py' old {{width}}"
+
+# Review menu (GitHub-style). Press X on a file (Files panel, or a commit's file list).
+# c comment · t ask the agent (popup) · T full-screen chat with the agent · g note · l list · r resolve
+# The logic lives in review.py next to this file; agents are found via herdr.
+customCommands:
+  - key: "X"
+    description: "Review"
+    commandMenu:
+      - key: "c"
+        description: "Comment on a changed line"
+        context: "files"
+        prompts:
+          - type: "menuFromCommand"
+            title: "Line (/ to filter)"
+            key: "Line"
+            command: 'python3 "@HOME@/.config/lazygit-review/review.py" lines {{.SelectedPath | quote}}'
+            filter: '^(?P<loc>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .loc }}"
+            labelFormat: "{{ .label }}"
+          - type: "input"
+            title: "Review comment"
+            key: "Comment"
+        command: 'python3 "@HOME@/.config/lazygit-review/review.py" add {{.Form.Line | quote}} {{.Form.Comment | quote}}'
+        output: "popup"
+        outputTitle: "Review"
+      - key: "t"
+        description: "Ask the worktree's agent about a line (reply in a popup)"
+        context: "files"
+        loadingText: "Waiting for the agent's reply…"
+        prompts:
+          - type: "menuFromCommand"
+            title: "Line (/ to filter)"
+            key: "Line"
+            command: 'python3 "@HOME@/.config/lazygit-review/review.py" lines {{.SelectedPath | quote}}'
+            filter: '^(?P<loc>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .loc }}"
+            labelFormat: "{{ .label }}"
+          - type: "menuFromCommand"
+            title: "Which agent?"
+            key: "Agent"
+            command: 'python3 "@HOME@/.config/lazygit-review/review.py" agents'
+            filter: '^(?P<id>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .id }}"
+            labelFormat: "{{ .label }}"
+          - type: "input"
+            title: "Question for the agent"
+            key: "Question"
+        command: 'python3 "@HOME@/.config/lazygit-review/review.py" ask {{.Form.Line | quote}} {{.Form.Agent | quote}} {{.Form.Question | quote}}'
+        output: "popup"
+        outputTitle: "Review"
+      - key: "T"
+        description: "Review chat in Neovim: the file on top, the agent below"
+        context: "files"
+        prompts:
+          - type: "menuFromCommand"
+            condition: '{{ ne (runCommand (printf "python3 @HOME@/.config/lazygit-review/review.py chattargets --files=%s --cfile= --sha= --count" .SelectedPath)) "1" }}'
+            title: "Which file?"
+            key: "Target"
+            command: 'python3 @HOME@/.config/lazygit-review/review.py chattargets {{printf "--files=%s" .SelectedPath | quote}} --cfile= --sha='
+            filter: '^(?P<v>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .v }}"
+            labelFormat: "{{ .label }}"
+          - type: "menuFromCommand"
+            condition: '{{ ne (runCommand (printf "python3 @HOME@/.config/lazygit-review/review.py chatagents --files=%s --cfile= --sha= --target=%s --count" .SelectedPath .Form.Target)) "1" }}'
+            title: "Which agent?"
+            key: "Agent"
+            command: 'python3 @HOME@/.config/lazygit-review/review.py chatagents {{printf "--files=%s" .SelectedPath | quote}} --cfile= --sha= {{printf "--target=%s" .Form.Target | quote}}'
+            filter: '^(?P<v>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .v }}"
+            labelFormat: "{{ .label }}"
+        command: 'python3 @HOME@/.config/lazygit-review/review.py chat {{printf "--files=%s" .SelectedPath | quote}} --cfile= --sha= {{printf "--target=%s" .Form.Target | quote}} {{printf "--agent=%s" .Form.Agent | quote}}'
+        output: "terminal"
+      - key: "g"
+        description: "General comment (REVIEW.md)"
+        context: "files"
+        prompts:
+          - type: "input"
+            title: "General review comment"
+            key: "Comment"
+        command: 'python3 "@HOME@/.config/lazygit-review/review.py" note {{.Form.Comment | quote}}'
+        output: "popup"
+        outputTitle: "Review"
+      - key: "c"
+        description: "Comment on a changed line"
+        context: "commitFiles"
+        prompts:
+          - type: "menuFromCommand"
+            title: "Line (/ to filter)"
+            key: "Line"
+            command: 'python3 "@HOME@/.config/lazygit-review/review.py" lines {{.SelectedCommitFilePath | quote}} --commit {{.SelectedCommit.Hash}}'
+            filter: '^(?P<loc>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .loc }}"
+            labelFormat: "{{ .label }}"
+          - type: "input"
+            title: "Review comment"
+            key: "Comment"
+        command: 'python3 "@HOME@/.config/lazygit-review/review.py" add {{.Form.Line | quote}} {{.Form.Comment | quote}} --commit {{.SelectedCommit.Hash}}'
+        output: "popup"
+        outputTitle: "Review"
+      - key: "t"
+        description: "Ask the worktree's agent about a line (reply in a popup)"
+        context: "commitFiles"
+        loadingText: "Waiting for the agent's reply…"
+        prompts:
+          - type: "menuFromCommand"
+            title: "Line (/ to filter)"
+            key: "Line"
+            command: 'python3 "@HOME@/.config/lazygit-review/review.py" lines {{.SelectedCommitFilePath | quote}} --commit {{.SelectedCommit.Hash}}'
+            filter: '^(?P<loc>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .loc }}"
+            labelFormat: "{{ .label }}"
+          - type: "menuFromCommand"
+            title: "Which agent?"
+            key: "Agent"
+            command: 'python3 "@HOME@/.config/lazygit-review/review.py" agents --commit {{.SelectedCommit.Hash}}'
+            filter: '^(?P<id>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .id }}"
+            labelFormat: "{{ .label }}"
+          - type: "input"
+            title: "Question for the agent"
+            key: "Question"
+        command: 'python3 "@HOME@/.config/lazygit-review/review.py" ask {{.Form.Line | quote}} {{.Form.Agent | quote}} {{.Form.Question | quote}} --commit {{.SelectedCommit.Hash}}'
+        output: "popup"
+        outputTitle: "Review"
+      - key: "T"
+        description: "Review chat in Neovim: the file on top, the agent below"
+        context: "commitFiles"
+        prompts:
+          - type: "menuFromCommand"
+            condition: '{{ ne (runCommand (printf "python3 @HOME@/.config/lazygit-review/review.py chattargets --files= --cfile=%s --sha=%s --count" .SelectedCommitFilePath .SelectedCommit.Hash)) "1" }}'
+            title: "Which file?"
+            key: "Target"
+            command: 'python3 @HOME@/.config/lazygit-review/review.py chattargets --files= {{printf "--cfile=%s" .SelectedCommitFilePath | quote}} --sha={{.SelectedCommit.Hash}}'
+            filter: '^(?P<v>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .v }}"
+            labelFormat: "{{ .label }}"
+          - type: "menuFromCommand"
+            condition: '{{ ne (runCommand (printf "python3 @HOME@/.config/lazygit-review/review.py chatagents --files= --cfile=%s --sha=%s --target=%s --count" .SelectedCommitFilePath .SelectedCommit.Hash .Form.Target)) "1" }}'
+            title: "Which agent?"
+            key: "Agent"
+            command: 'python3 @HOME@/.config/lazygit-review/review.py chatagents --files= {{printf "--cfile=%s" .SelectedCommitFilePath | quote}} --sha={{.SelectedCommit.Hash}} {{printf "--target=%s" .Form.Target | quote}}'
+            filter: '^(?P<v>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .v }}"
+            labelFormat: "{{ .label }}"
+        command: 'python3 @HOME@/.config/lazygit-review/review.py chat --files= {{printf "--cfile=%s" .SelectedCommitFilePath | quote}} --sha={{.SelectedCommit.Hash}} {{printf "--target=%s" .Form.Target | quote}} {{printf "--agent=%s" .Form.Agent | quote}}'
+        output: "terminal"
+      - key: "g"
+        description: "General comment (REVIEW.md)"
+        context: "commitFiles"
+        prompts:
+          - type: "input"
+            title: "General review comment"
+            key: "Comment"
+        command: 'python3 "@HOME@/.config/lazygit-review/review.py" note {{.Form.Comment | quote}} --commit {{.SelectedCommit.Hash}}'
+        output: "popup"
+        outputTitle: "Review"
+      # The diff panel (Enter on a file) is lazygit's "normal" context; it can't tell an
+      # uncommitted file from a commit's file, so `mainlines` offers whichever has changes.
+      - key: "c"
+        description: "Comment on a changed line"
+        context: "normal"
+        prompts:
+          - type: "menuFromCommand"
+            title: "Line (/ to filter)"
+            key: "Line"
+            command: 'python3 "@HOME@/.config/lazygit-review/review.py" mainlines {{.SelectedPath | quote}} {{.SelectedCommitFilePath | quote}} {{.SelectedCommit.Hash | quote}}'
+            filter: '^(?P<loc>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .loc }}"
+            labelFormat: "{{ .label }}"
+          - type: "input"
+            title: "Review comment"
+            key: "Comment"
+        command: 'python3 "@HOME@/.config/lazygit-review/review.py" add {{.Form.Line | quote}} {{.Form.Comment | quote}}'
+        output: "popup"
+        outputTitle: "Review"
+      - key: "t"
+        description: "Ask the worktree's agent about a line (reply in a popup)"
+        context: "normal"
+        loadingText: "Waiting for the agent's reply…"
+        prompts:
+          - type: "menuFromCommand"
+            title: "Line (/ to filter)"
+            key: "Line"
+            command: 'python3 "@HOME@/.config/lazygit-review/review.py" mainlines {{.SelectedPath | quote}} {{.SelectedCommitFilePath | quote}} {{.SelectedCommit.Hash | quote}}'
+            filter: '^(?P<loc>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .loc }}"
+            labelFormat: "{{ .label }}"
+          - type: "menuFromCommand"
+            title: "Which agent?"
+            key: "Agent"
+            command: 'python3 "@HOME@/.config/lazygit-review/review.py" agents {{.Form.Line | quote}}'
+            filter: '^(?P<id>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .id }}"
+            labelFormat: "{{ .label }}"
+          - type: "input"
+            title: "Question for the agent"
+            key: "Question"
+        command: 'python3 "@HOME@/.config/lazygit-review/review.py" ask {{.Form.Line | quote}} {{.Form.Agent | quote}} {{.Form.Question | quote}}'
+        output: "popup"
+        outputTitle: "Review"
+      - key: "T"
+        description: "Review chat in Neovim: the file on top, the agent below"
+        context: "normal"
+        prompts:
+          - type: "menuFromCommand"
+            condition: '{{ ne (runCommand (printf "python3 @HOME@/.config/lazygit-review/review.py chattargets --panel=main --files=%s --cfile=%s --sha=%s --count" .SelectedPath .SelectedCommitFilePath .SelectedCommit.Hash)) "1" }}'
+            title: "Which file?"
+            key: "Target"
+            command: 'python3 @HOME@/.config/lazygit-review/review.py chattargets --panel=main {{printf "--files=%s" .SelectedPath | quote}} {{printf "--cfile=%s" .SelectedCommitFilePath | quote}} --sha={{.SelectedCommit.Hash}}'
+            filter: '^(?P<v>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .v }}"
+            labelFormat: "{{ .label }}"
+          - type: "menuFromCommand"
+            condition: '{{ ne (runCommand (printf "python3 @HOME@/.config/lazygit-review/review.py chatagents --panel=main --files=%s --cfile=%s --sha=%s --target=%s --count" .SelectedPath .SelectedCommitFilePath .SelectedCommit.Hash .Form.Target)) "1" }}'
+            title: "Which agent?"
+            key: "Agent"
+            command: 'python3 @HOME@/.config/lazygit-review/review.py chatagents --panel=main {{printf "--files=%s" .SelectedPath | quote}} {{printf "--cfile=%s" .SelectedCommitFilePath | quote}} --sha={{.SelectedCommit.Hash}} {{printf "--target=%s" .Form.Target | quote}}'
+            filter: '^(?P<v>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .v }}"
+            labelFormat: "{{ .label }}"
+        command: 'python3 @HOME@/.config/lazygit-review/review.py chat --panel=main {{printf "--files=%s" .SelectedPath | quote}} {{printf "--cfile=%s" .SelectedCommitFilePath | quote}} --sha={{.SelectedCommit.Hash}} {{printf "--target=%s" .Form.Target | quote}} {{printf "--agent=%s" .Form.Agent | quote}}'
+        output: "terminal"
+      - key: "g"
+        description: "General comment (REVIEW.md)"
+        context: "normal"
+        prompts:
+          - type: "input"
+            title: "General review comment"
+            key: "Comment"
+        command: 'python3 "@HOME@/.config/lazygit-review/review.py" note {{.Form.Comment | quote}}{{if .SelectedCommitFilePath}} --commit {{.SelectedCommit.Hash}}{{end}}'
+        output: "popup"
+        outputTitle: "Review"
+      - key: "h"
+        description: "Review log for this ticket (~/notes/reviews)"
+        context: "files"
+        command: 'python3 @HOME@/.config/lazygit-review/review.py log'
+        output: "popup"
+        outputTitle: "Review log"
+      - key: "h"
+        description: "Review log for this ticket (~/notes/reviews)"
+        context: "commitFiles"
+        command: 'python3 @HOME@/.config/lazygit-review/review.py log --commit {{.SelectedCommit.Hash}}'
+        output: "popup"
+        outputTitle: "Review log"
+      - key: "h"
+        description: "Review log for this ticket (~/notes/reviews)"
+        context: "normal"
+        command: 'python3 @HOME@/.config/lazygit-review/review.py log{{if .SelectedCommitFilePath}} --commit {{.SelectedCommit.Hash}}{{end}}'
+        output: "popup"
+        outputTitle: "Review log"
+      - key: "i"
+        description: "Ticket description (from PLAN.md)"
+        context: "files"
+        prompts:
+          - type: "menuFromCommand"
+            condition: '{{ eq (runCommand "python3 @HOME@/.config/tickets/tickets.py detect") "none" }}'
+            title: "Ticket"
+            key: "Ticket"
+            command: "python3 @HOME@/.config/tickets/tickets.py list"
+            filter: '^(?P<id>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .id }}"
+            labelFormat: "{{ .label }}"
+        command: >-
+          python3 @HOME@/.config/tickets/tickets.py
+          {{if .Form.Ticket}}show {{.Form.Ticket | quote}}{{else}}current{{end}}
+        output: "popup"
+        outputTitle: "Ticket"
+      - key: "i"
+        description: "Ticket description (from PLAN.md)"
+        context: "commitFiles"
+        prompts:
+          - type: "menuFromCommand"
+            condition: '{{ eq (runCommand (printf "python3 @HOME@/.config/tickets/tickets.py detect --commit %s" .SelectedCommit.Hash)) "none" }}'
+            title: "Ticket"
+            key: "Ticket"
+            command: "python3 @HOME@/.config/tickets/tickets.py list"
+            filter: '^(?P<id>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .id }}"
+            labelFormat: "{{ .label }}"
+        command: >-
+          python3 @HOME@/.config/tickets/tickets.py
+          {{if .Form.Ticket}}show {{.Form.Ticket | quote}}{{else}}current --commit {{.SelectedCommit.Hash}}{{end}}
+        output: "popup"
+        outputTitle: "Ticket"
+      - key: "i"
+        description: "Ticket description (from PLAN.md)"
+        context: "normal"
+        prompts:
+          - type: "menuFromCommand"
+            condition: '{{ eq (runCommand (printf "python3 @HOME@/.config/tickets/tickets.py detect%s" (or (and .SelectedCommitFilePath (printf " --commit %s" .SelectedCommit.Hash)) ""))) "none" }}'
+            title: "Ticket"
+            key: "Ticket"
+            command: "python3 @HOME@/.config/tickets/tickets.py list"
+            filter: '^(?P<id>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .id }}"
+            labelFormat: "{{ .label }}"
+        command: >-
+          python3 @HOME@/.config/tickets/tickets.py
+          {{if .Form.Ticket}}show {{.Form.Ticket | quote}}{{else}}current{{if .SelectedCommitFilePath}} --commit {{.SelectedCommit.Hash}}{{end}}{{end}}
+        output: "popup"
+        outputTitle: "Ticket"
+      - key: "l"
+        description: "List open review comments (all worktrees)"
+        context: "files, commitFiles, normal"
+        command: 'python3 "@HOME@/.config/lazygit-review/review.py" list'
+        output: "popup"
+        outputTitle: "Open review comments"
+      - key: "r"
+        description: "Resolve (delete) a review comment"
+        context: "files, commitFiles, normal"
+        prompts:
+          - type: "menuFromCommand"
+            title: "Comment to resolve (all worktrees)"
+            key: "Loc"
+            command: 'python3 "@HOME@/.config/lazygit-review/review.py" open'
+            filter: '^(?P<loc>[^\t]+)\t(?P<label>.*)$'
+            valueFormat: "{{ .loc }}"
+            labelFormat: "{{ .label }}"
+        command: 'python3 "@HOME@/.config/lazygit-review/review.py" resolve {{.Form.Loc | quote}}'
+        output: "popup"
+        outputTitle: "Review"
+
+  # Ticket popup: I shows the PLAN.md ticket for this commit (Refs: footer) or branch (tN/...).
+  # If none can be detected (e.g. on main), pick one from the list.
+  - key: "I"
+    context: "commits, commitFiles, subCommits, reflogCommits, normal"
+    description: "Show ticket (from PLAN.md)"
+    prompts:
+      - type: "menuFromCommand"
+        condition: '{{ eq (runCommand (printf "python3 @HOME@/.config/tickets/tickets.py detect --commit %s" .SelectedCommit.Hash)) "none" }}'
+        title: "Ticket"
+        key: "Ticket"
+        command: "python3 @HOME@/.config/tickets/tickets.py list"
+        filter: '^(?P<id>[^\t]+)\t(?P<label>.*)$'
+        valueFormat: "{{ .id }}"
+        labelFormat: "{{ .label }}"
+    command: >-
+      python3 @HOME@/.config/tickets/tickets.py
+      {{if .Form.Ticket}}show {{.Form.Ticket | quote}}{{else}}current --commit {{.SelectedCommit.Hash}}{{end}}
+    output: "popup"
+    outputTitle: "Ticket"
+
+  - key: "I"
+    context: "global"
+    description: "Show ticket (from PLAN.md)"
+    prompts:
+      - type: "menuFromCommand"
+        condition: '{{ eq (runCommand "python3 @HOME@/.config/tickets/tickets.py detect") "none" }}'
+        title: "Ticket"
+        key: "Ticket"
+        command: "python3 @HOME@/.config/tickets/tickets.py list"
+        filter: '^(?P<id>[^\t]+)\t(?P<label>.*)$'
+        valueFormat: "{{ .id }}"
+        labelFormat: "{{ .label }}"
+    command: >-
+      python3 @HOME@/.config/tickets/tickets.py
+      {{if .Form.Ticket}}show {{.Form.Ticket | quote}}{{else}}current{{end}}
+    output: "popup"
+    outputTitle: "Ticket"
