@@ -74,6 +74,32 @@ fi
 
 mkdir -p "$HOME/notes/reviews" "$HOME/notes/plans"
 
+say "Past-learnings search (MCP server notes-search) for Claude Code and Codex"
+SEARCH=(python3 "$HOME/.config/tickets/notes_search.py" serve)
+if command -v claude >/dev/null; then
+  if claude mcp get notes-search >/dev/null 2>&1; then echo "    Claude Code: already registered"
+  else claude mcp add --scope user notes-search -- "${SEARCH[@]}" >/dev/null && echo "    Claude Code: registered"; fi
+else
+  echo "    Claude Code not installed: run ./install.sh --no-brew again after installing it"
+fi
+if command -v codex >/dev/null; then
+  if codex mcp get notes-search >/dev/null 2>&1; then echo "    Codex: already registered"
+  else codex mcp add notes-search -- "${SEARCH[@]}" >/dev/null && echo "    Codex: registered"; fi
+  # it only reads the notes: let task agents call it without an approval prompt
+  python3 - "${CODEX_HOME:-$HOME/.codex}/config.toml" <<'PY'
+import sys
+p, head = sys.argv[1], "[mcp_servers.notes-search]\n"
+s = open(p).read()
+if head in s:
+    i = s.index(head) + len(head)
+    end = s.find("\n[", i)
+    if "default_tools_approval_mode" not in s[i:end if end != -1 else len(s)]:
+        open(p, "w").write(s[:i] + 'default_tools_approval_mode = "approve"  # read-only search: no prompt\n' + s[i:])
+PY
+else
+  echo "    Codex not installed: run ./install.sh --no-brew again after installing it"
+fi
+
 say "Neovim plugins"
 if command -v nvim >/dev/null; then
   nvim --headless "+Lazy! restore" +qa >/dev/null 2>&1 && echo "    installed (versions from lazy-lock.json)" \

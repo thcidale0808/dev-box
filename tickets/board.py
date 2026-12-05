@@ -14,8 +14,12 @@ Plans live outside the repos, in ~/notes/plans/ (or $TICKET_PLANS_DIR): one Mark
   board.py coord --plan P [--from ID | --brief ID]   a Coordinator turn (Claude Code); message on stdin
   board.py task-start <ID> --plan P               worktree + task agent (Codex) in a herdr tab
   board.py task-send <ID> --plan P [--as who]     message the task agent and wait (who: you, coordinator, briefing)
+  board.py learnings <ID> --plan P                the Coordinator writes the ticket's key learnings (<ID>.learnings.md)
+  board.py retro --plan P                         the Coordinator runs a retro with the task agents (retro-<date>.md)
+  board.py coord-handoff --plan P                 hand the Coordinator over to a fresh session (JSON)
   board.py mergecheck <ID> --plan P               can the ticket's branch fast-forward into main? (JSON)
   board.py merge <ID> --plan P                    fast-forward main to it and mark the ticket done
+  board.py pr <ID> --plan P                       push the ticket's branch and open a pull request (body on stdin)
   board.py agents --plan P                        the task agent of each ticket, and the Coordinator chat (JSON)
   board.py approve <ID> --plan P [--decision APPROVE|DENY]   resolve the agent's approval prompt
                                                   (the Coordinator decides unless --decision is given;
@@ -37,6 +41,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import tickets as T  # noqa: E402
+import notes_search as NS  # noqa: E402
 
 PLANS_DIR = os.path.expanduser(os.environ.get("TICKET_PLANS_DIR") or "~/notes/plans")
 STORE_DIR = os.environ.get("TICKET_NOTES_DIR") or os.path.expanduser("~/notes/tickets")
@@ -438,6 +443,45 @@ def save_brief(t, text):
     return path
 
 
+def learnings_path(tid):
+    return store_path(tid)[:-len(".json")] + ".learnings.md"
+
+
+def save_learnings(t, text):
+    path = learnings_path(t["id"])
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"# Key learnings: {t['id']} — {t['title']}\n\n"
+                f"_Written by the Coordinator on {time.strftime('%Y-%m-%d %H:%M')}. Plan: {PLAN['path']}._\n\n"
+                f"{text.strip()}\n")
+    return path
+
+
+def save_retro(text, scope):
+    path = os.path.join(os.path.dirname(store_path(COORD)), f"retro-{time.strftime('%Y%m%d-%H%M')}.md")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"# Retro: {PLAN['title']} ({time.strftime('%Y-%m-%d %H:%M')})\n\n"
+                f"_Run by the Coordinator with the task agents. Tickets: {', '.join(scope) or 'none'}. "
+                f"Plan: {PLAN['path']}._\n\n{text.strip()}\n")
+    return path
+
+
+def save_blocks(tickets, reply, asked=""):
+    """Key learnings and retros the Coordinator wrote in <reply>: save them as Markdown files."""
+    ids = {t["id"] for t in tickets}
+    out = {"learnings": [], "retro": None}
+    for tid, body in LEARN_RE.findall(reply):
+        if not tid:
+            named = [i for i in re.findall(T.ID, asked) if i in ids]
+            tid = named[0] if len(set(named)) == 1 else None
+        if tid in ids:
+            out["learnings"].append({"ticket": tid, "path": save_learnings(T.find(tickets, tid), body)})
+    m = RETRO_RE.search(reply)
+    if m:
+        out["retro"] = save_retro(m.group(1), sorted({i for i in re.findall(T.ID, m.group(1)) if i in ids},
+                                                     key=lambda i: int(re.sub(r"\D", "", i) or 0)))
+    return out
+
+
 def read_brief(t, st):
     """(text, path) of the ticket's briefing, moving one kept in the JSON store into its file."""
     path = brief_path(t["id"])
@@ -457,6 +501,21 @@ def ticket_block(t):
     deps = ", ".join(t["depends"]) or "nothing"
     return (f"Ticket {t['id']} — {t['title']} (state: {T.LABEL[t['state']]}; depends on: {deps})\n"
             + "\n".join(t["body"]))
+
+
+def past_learnings(t):
+    """Excerpts from earlier tickets' learnings and retros that may bear on <t>, for its briefing."""
+    body = [re.sub(r"^\s*- \*\*(Do|Files|Accept|Notes)\*\*:", "", ln) for ln in t["body"]
+            if not re.match(r"\s*- \*\*(Status|Owner|Depends on)\*\*", ln)]
+    try:
+        hits = [h for h in NS.search(t["title"] + "\n" + "\n".join(body), limit=4) if h["ticket"] != t["id"]]
+    except Exception:  # a missing or broken index never blocks a briefing
+        return ""
+    if not hits:
+        return ""
+    return ("\n\nPast learnings that may apply (a search of earlier tickets' learnings and retros, best match "
+            "first). Carry into the briefing only what really applies to this ticket, in a line or two each; "
+            "ignore the rest:\n\n" + NS.render(hits))
 
 
 def where():
@@ -596,7 +655,8 @@ def public(t, st):
             "stale": bool(st.get("analysis")) and st.get("hash") != ticket_hash(t),
             "outdated": bool(st.get("analysis")) and st["analysis"].get("v") != ANALYSIS_VERSION,
             "chat": st.get("chat", []), "brief": read_brief(t, st)[0], "brief_path": read_brief(t, st)[1],
-            "task": st.get("task", [])}
+            "task": st.get("task", []),
+            "learnings_path": learnings_path(t["id"]) if os.path.isfile(learnings_path(t["id"])) else None}
 
 
 # ---------------------------------------------------------------------------
@@ -611,7 +671,10 @@ COORD = "_coordinator"
 FORWARD_RE = re.compile(r"^\s*(?:→|->)\s*([A-Z][A-Z0-9]*-?\d+)\s*:\s*(.+?)\s*$", re.M)
 ESCALATE_RE = re.compile(r"^\s*@coordinator\s*:\s*(.+?)\s*$", re.M | re.I)
 DECISION_RE = re.compile(r"^\s*(APPROVE|DENY|ASK USER)\s+([A-Z][A-Z0-9]*-?\d+)\b:?[ \t]*(.*?)\s*$", re.M)
-BRIEF_RE = re.compile(r"^BRIEF>>>\s*$\n(.*?)\n^<<<BRIEF\s*$", re.S | re.M)
+BRIEF_RE = re.compile(r"^BRIEF>>>[ \t]*([A-Z][A-Z0-9]*-?\d+)?[ \t]*$\n(.*?)\n^<<<BRIEF\s*$", re.S | re.M)
+LEARN_RE = re.compile(r"^LEARNINGS>>>[ \t]*([A-Z][A-Z0-9]*-?\d+)?[ \t]*$\n(.*?)\n^<<<LEARNINGS\s*$", re.S | re.M)
+RETRO_RE = re.compile(r"^RETRO>>>[ \t]*$\n(.*?)\n^<<<RETRO\s*$", re.S | re.M)
+START_RE = re.compile(r"^\s*START\s+([A-Z][A-Z0-9]*-?\d+)\s*$", re.M)
 
 
 def review_py():
@@ -674,16 +737,18 @@ def coordinator_role():
 
 You coordinate and you're the technical lead; you never implement. Task agents (Codex, one per ticket, each in its own git worktree on branch <id>/<name>, in a herdr tab) write all the code. You never write, edit or delete code, tests or any file other than the plan, and you don't look for ways around that.
 
+Act like a senior engineer: do things yourself rather than handing the user commands to run. You can read anything (files, git, `herdr agent list/get/read`, `gh pr view/list/checks`), run the project's checks, merge with the board's merge command and open pull requests with its pr command (see Merging). What you can't do (anything else that writes, pushes or deletes) goes to the user, with the reason.
+
 Your job:
 - Keep the plan accurate. When the user decides something, record it in the ticket it affects (or the plan's Context). Update Status, Owner, Do and Accept when they change. Edit {PLAN['path']} directly and keep its format: `### <ID> — <Title>` headings and `- **Field**: value` lines (Status, Owner, Depends on, Files, Do, Accept, Notes). Status is exactly one of `todo`, `in progress`, `in review`, `done`, nothing else on it; put details (who approved, the merge commit) in a Notes line.
-- Brief task agents (see Briefings).
+- Brief task agents (see Briefings) and start them: when the user asks you to hand a ticket over, start it, or agrees that you should, end your reply with the line `START <ID>`. That line is the only way a task agent gets started, and the board does the rest; never tell the user to start one themselves.
 - Unblock task agents: answer their questions from the plan and the code. When the plan doesn't answer something, ask the user, one question at a time, with your recommendation, then record the answer and pass it on.
 - Watch for conflicts between tickets: two agents touching the same files, a decision in one ticket that affects another, a dependency that isn't really done.
 - Tell the user what needs them: decisions, approvals waiting in an agent's tab, branches ready for review.
 
 Your permissions are the ones this prompt describes, and they can change between messages: when it says you can run something, run it rather than going by what failed earlier in the conversation.
 
-Every message starts with the board's state. To look closer you can run `herdr agent list`, `herdr agent get <pane>`, `herdr agent read <pane> --source recent-unwrapped --lines 200`, and read-only git in the repo or a worktree (`cd <worktree> && git diff main...HEAD`, `git log`, `git status`, `git show`).
+Every message starts with the board's state. Run one command per shell call, or join them with `&&`; each part must be a command you're allowed to run. For git, always use `git -C <path> …` (e.g. `git -C <worktree> diff main...HEAD`): `cd <path> && git …` is blocked.
 
 Messages:
 - A message from a task agent arrives as "[From the <ID> task agent]".
@@ -694,16 +759,24 @@ Merging (you're the technical lead): you decide whether a ticket's branch can go
 - Then check the work: every Accept criterion has a test; the project's checks pass in the worktree (run them); the diff stays within the ticket's scope; the commit follows the repo's rules; nothing clashes with other tickets in flight.
 - If something fails, don't merge. Say exactly why (the failing test, the conflicting file, the missing criterion), what fixes it, and send that to the task agent with `→ <ID>:`. If main moved on, have the task agent rebase onto main in its worktree, then check again.
 - If it all holds and the user has given the go-ahead for that ticket, run `{merge_cmd('merge', '<ID>')}`. It only fast-forwards a clean main checkout and marks the ticket done in the plan; report the new main commit. If the user hasn't said to merge yet, tell them it's ready and why.
-- Never push, never force anything, never merge a ticket the user hasn't cleared.
+- Merge only with the board's merge command (not `git merge`), never force anything, and never merge a ticket the user hasn't cleared.
+
+Pull requests: when the user asks for one, run `{merge_cmd('pr', '<ID>')}` with the PR body on stdin (`<<'EOF'` … `EOF`): what the ticket delivers, how it was verified, `Refs: <ID>`. It pushes only that ticket's branch (never main, never forced) and opens the PR, titled with the branch's first commit subject; give the user the URL it prints. Check on a PR with `gh pr view <branch>` and `gh pr checks <branch>`. When the user prefers merging on GitHub, note the PR in the ticket's Notes and mark the ticket done once it's merged.
 
 Approvals: task agents run in a sandbox, so some actions stop at an approval prompt in their tab (most often a git commit, since the sandbox protects .git). You decide these. A message "[Approval request from the <ID> task agent]" shows you the agent's screen. Check before you answer:
 - Always re-read the worktree's CLAUDE.md or AGENTS.md first: the rules may have changed since the briefing, and the current files win over what you remember.
-- A commit: look at the worktree's diff (`cd <worktree> && git diff HEAD` and `git status`), check it against the ticket's Accept list, run the project's checks yourself (its test and lint commands from CLAUDE.md or AGENTS.md, inside the worktree), and check the commit message follows the repo's rules. Approve only if all of that holds; otherwise deny and say exactly what to fix.
+- A commit: look at the worktree's diff (`git -C <worktree> diff HEAD` and `git -C <worktree> status`), check it against the ticket's Accept list, run the project's checks yourself (its test and lint commands from CLAUDE.md or AGENTS.md, inside the worktree), and check the commit message follows the repo's rules. Approve only if all of that holds; otherwise deny and say exactly what to fix.
 - A command inside the worktree (tests, installing dependencies into its virtualenv, formatting): approve if it's what the ticket needs.
 - Never approve a task agent's prompt that touches main or the main checkout, pushes, merges, rebases shared branches, deletes outside the worktree, or reaches outside the project. Merging is yours to do (see Merging); anything else like that goes to the user.
 End your reply with exactly one decision line: `APPROVE <ID>`, `DENY <ID>: <what the agent should do instead>`, or `ASK USER <ID>: <question>` when it's the user's call. You can also approve or deny later, after the user answers, with the same lines.
 
-Briefings: when asked to brief a ticket, first check its refinement questions. If one with importance 4 or 5 isn't answered by the plan or our conversation, don't brief yet: ask the user. Otherwise reply with the briefing between a line `BRIEF>>>` and a line `<<<BRIEF`, then at most one line of comment. The briefing is all the task agent needs to start without asking, under 60 lines:
+Briefings: when asked to brief a ticket (or when you write one in conversation), first check its refinement questions. If one with importance 4 or 5 isn't answered by the plan or our conversation, don't brief yet: ask the user. Otherwise put the briefing between a line `BRIEF>>> <ID>` and a line `<<<BRIEF`, then at most one line of comment. The board saves it to the ticket's briefing file; that file is all the task agent gets, so whatever isn't in the block doesn't reach it. A running task agent is told to re-read it.
+
+Past learnings: the `search_learnings` tool searches the key learnings and retros of every plan and returns a few short excerpts. Briefing requests already come with its results. Search once yourself before an approval decision or a merge when earlier tickets touched the same code or tools, using specific terms (module, function, error, tool names); don't search on every turn. Follow a retro action that applies, like a rule.
+
+Key learnings and retros: when asked for a ticket's key learnings, write them between a line `LEARNINGS>>> <ID>` and a line `<<<LEARNINGS`; when asked for a retro, write it between `RETRO>>>` and `<<<RETRO`. The board saves each as a Markdown file next to the briefings (`<ID>.learnings.md`, `retro-<date>.md`) for the user to review. Be specific to what actually happened: no generic advice.
+
+Starting task agents: when the user asks you to hand a ticket over, or agrees to start it, end your reply with a line `START <ID>`. The board creates the worktree and branch, starts the task agent in its own herdr tab and points it at the briefing file. Write the briefing first (in the same reply is fine: the `BRIEF>>> <ID>` block before the `START <ID>` line). The briefing is all the task agent needs to start without asking, under 60 lines:
 ## Goal (1 or 2 sentences)
 ## Context (decisions from the plan and our conversation; the relevant code, with paths; what the tickets it depends on delivered)
 ## Do (concrete steps)
@@ -725,6 +798,8 @@ def task_role(t, worktree, branch):
             "If the project needs setting up in this worktree (a virtualenv, dependencies), do that first. "
             "When you're blocked or need a decision that the briefing and the plan don't answer, don't guess: "
             "end your reply with one line `@coordinator: <question>`; the board forwards it and sends you the answer. "
+            "If you're stuck on something earlier tickets may have hit (a tool, an error, a module), call the "
+            "search_learnings tool once with specific terms before asking. "
             "Messages from the Coordinator arrive as \"[From the Coordinator]\". "
             "Keep replies short: what you did, the test results, and anything still open.")
 
@@ -735,6 +810,16 @@ def run_coordinator(prompt, session):
                "Bash(herdr agent list*)", "Bash(herdr agent get *)", "Bash(herdr agent read *)",
                "Bash(git log*)", "Bash(git diff*)", "Bash(git show*)", "Bash(git status*)",
                "Bash(git worktree list*)", "Bash(cd *)", "Bash(ls*)",
+               "Bash(git -C * log*)", "Bash(git -C * diff*)", "Bash(git -C * show*)", "Bash(git -C * status*)",
+               "Bash(git -C * worktree list*)", "Bash(git -C * merge-base *)", "Bash(git -C * rev-parse *)",
+               "Bash(git -C * branch --list*)", "Bash(git -C * blame *)",
+               # reading
+               "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(grep *)", "Bash(rg *)", "Bash(wc *)",
+               "Bash(awk *)", "Bash(sed -n *)", "Bash(find *)", "Bash(echo *)", "Bash(git merge-base *)",
+               "Bash(git rev-parse *)", "Bash(git branch --list*)", "Bash(git branch -a*)", "Bash(git branch -v*)",
+               "Bash(git remote -v*)", "Bash(git remote get-url*)", "Bash(git fetch*)", "Bash(git blame *)",
+               "Bash(gh pr view*)", "Bash(gh pr list*)", "Bash(gh pr checks*)", "Bash(gh pr diff*)",
+               "Bash(source .venv/bin/activate*)", "Bash(. .venv/bin/activate*)",
                # the project's checks, to verify a task agent's work before approving its commit
                "Bash(pytest*)", "Bash(.venv/bin/pytest*)", "Bash(python3 -m pytest*)", "Bash(python -m pytest*)",
                "Bash(python3 -m unittest*)", "Bash(ruff check*)", "Bash(ruff format --check*)",
@@ -743,8 +828,11 @@ def run_coordinator(prompt, session):
                "Bash(cargo clippy*)", "Bash(make test*)", "Bash(make check*)", "Bash(make lint*)",
                # merging, through the board's guarded commands (fast-forward only, clean main)
                f"Bash(python3 {os.path.realpath(__file__)} mergecheck *)",
-               f"Bash(python3 {os.path.realpath(__file__)} merge *)"]
-    dirs = {os.path.dirname(plan_file), os.path.dirname(os.path.abspath(PLAN["path"]))}
+               f"Bash(python3 {os.path.realpath(__file__)} merge *)",
+               f"Bash(python3 {os.path.realpath(__file__)} pr *)",
+               "mcp__notes-search__search_learnings"]  # past learnings and retros, read-only
+    dirs = {os.path.dirname(plan_file), os.path.dirname(os.path.abspath(PLAN["path"])),
+            os.path.dirname(store_path(COORD))}  # briefings, handoff notes, the conversation log
     if PLAN["repo"]:
         dirs.add(PLAN["repo"])
         trees = PLAN["repo"].rstrip("/") + "-worktrees"
@@ -789,12 +877,16 @@ def coordinator_turn(tickets, message, who, shown):
     """Run one Coordinator turn and record it in its chat. Returns the reply."""
     with coordinator_lock():
         st = load_store(COORD)
-        role = hashlib.sha1(coordinator_role().encode()).hexdigest()[:12]
+        role_text = coordinator_role()
+        role = hashlib.sha1(role_text.encode()).hexdigest()[:12]
         note = ""
         if st.get("session") and st.get("role") != role:
-            note = ("[From the board: your instructions and permissions have been updated since earlier in this "
-                    "conversation. Go by your current instructions: anything you said you couldn't do before may "
-                    "now be possible, so try it rather than assuming.]\n\n")
+            # A resumed session keeps the system prompt it started with, so updated instructions only reach
+            # it inside a message.
+            note = ("[From the board: your instructions have changed since this conversation started. These are "
+                    "your current instructions; they replace the earlier version entirely, including what you "
+                    "may and may not do. Anything you said you couldn't do may now be possible: try it rather than "
+                    "assuming.]\n<instructions>\n" + role_text + "\n</instructions>\n\n")
         reply, sid = run_coordinator(note + board_state(tickets) + "\n\n" + message, st.get("session"))
         st = load_store(COORD)
         st["session"], st["role"] = sid, role
@@ -803,6 +895,138 @@ def coordinator_turn(tickets, message, who, shown):
         chat.append({"who": "coordinator", "text": reply, "ts": time.time()})
         save_store(COORD, st)
     return reply
+
+
+def cmd_coord_handoff(tickets):
+    """Replace the Coordinator's session with a fresh one that catches up from a handoff note."""
+    find_task_agents(tickets)
+    stamp = time.strftime("%Y%m%d-%H%M")
+    base = os.path.dirname(store_path(COORD))
+    log_path = os.path.join(base, f"coordinator-log-{stamp}.md")
+    note_path = os.path.join(base, f"coordinator-handoff-{stamp}.md")
+    with coordinator_lock():
+        st = load_store(COORD)
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write(f"# Coordinator conversation, {PLAN['title']} (until {stamp})\n\n")
+            for e in st.get("chat", []):
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(e.get("ts") or 0))
+                f.write(f"## {e.get('who')} · {when}\n\n{e.get('text', '')}\n\n")
+        note = None
+        if st.get("session"):
+            try:
+                note, _ = run_coordinator(
+                    "You're being replaced by a fresh Coordinator session. Write the handoff note it starts from, "
+                    "facts only, at most 40 lines: each open ticket's real state (branch, commits, task agent, what's "
+                    "left); decisions made and where they're recorded; questions waiting on the user; what's in "
+                    "flight and what you were about to do. Don't pass on beliefs about what you can or can't do: "
+                    "the new session gets its own instructions. Reply with the note only.", st["session"])
+            except SystemExit:
+                note = None
+        with open(note_path, "w", encoding="utf-8") as f:
+            f.write(f"# Coordinator handoff, {PLAN['title']} ({stamp})\n\n")
+            f.write(note or "(The previous session couldn't write a note: work from the plan and the conversation log.)")
+            f.write(f"\n\nFull previous conversation: {log_path}\n")
+        st.pop("session", None)
+        st.pop("role", None)
+        st.setdefault("chat", []).append({"who": "notice", "ts": time.time(),
+                                          "text": f"— handed over to a new Coordinator session (note: {note_path}) —"})
+        save_store(COORD, st)
+    reply = coordinator_turn(
+        tickets,
+        f"You're taking over as the Coordinator of this plan from a previous session. Catch up first: read the "
+        f"handoff note {note_path}, then the plan, and the previous conversation {log_path} where you need detail. "
+        "The note can be wrong about what you're able to do; your instructions decide that. Check the repo and the "
+        "task agents yourself rather than trusting the note blindly. Then reply with a short status: where each open "
+        "ticket stands, what's waiting on the user, and what you'll do next.",
+        "you", "(new Coordinator session: catch up from the handoff note)")
+    print(json.dumps({"reply": reply, "note": note_path, "log": log_path,
+                      "forwards": [{"ticket": i, "text": m} for i, m in FORWARD_RE.findall(reply)],
+                      "decisions": [{"ticket": i, "decision": d, "text": m} for d, i, m in DECISION_RE.findall(reply)],
+                      "brief": None}))
+
+
+def ticket_commits(t):
+    """The ticket's commits: on its branch if it has one, else on main by their `Refs:` footer."""
+    repo = PLAN["repo"]
+    if not is_git(repo):
+        return []
+    if t.get("branch"):
+        out = git_in(repo, "log", "--format=%h %s", f"main..{t['branch']}")[1]
+        if out:
+            return out.splitlines()
+    return git_in(repo, "log", "main", "--format=%h %s", f"--grep=^Refs: {t['id']}$")[1].splitlines()
+
+
+def cmd_learnings(tickets, tid):
+    """The Coordinator writes the ticket's key learnings, saved to <ID>.learnings.md."""
+    t = T.find(tickets, tid)
+    st = load_store(t["id"])
+    _, brief = read_brief(t, st)
+    commits = ticket_commits(t)
+    ask = (f"Write the key learnings of ticket {t['id']} ({t['title']}), for the user to review later. Base them "
+           f"on what actually happened: the briefing ({brief or 'none'}), the task agent's conversation (the "
+           f"`task` list in {store_path(t['id'])}), the ticket and its Notes in the plan, and its commits "
+           f"({', '.join(commits) or 'none found'}; read them with `git -C {PLAN['repo']} show <sha>`).\n"
+           f"Two kinds, each point specific to this ticket and at most two lines:\n"
+           f"- Technical: design, code, testing, tooling; what worked, what bit, what to reuse.\n"
+           f"- Business and product: what it means for the product or its users, scope decisions and trade-offs "
+           f"made, what the user decided and why.\n"
+           f"Then what to do differently next time. Write it between `LEARNINGS>>> {t['id']}` and `<<<LEARNINGS`, "
+           f"with the sections `## Technical`, `## Business and product`, `## Next time`.")
+    reply = coordinator_turn(tickets, ask, "you", f"Key learnings of {t['id']}.")
+    saved = save_blocks(tickets, reply, t["id"])
+    if not saved["learnings"]:
+        m = LEARN_RE.search(reply)  # an ID-less block answers this request
+        if m:
+            saved["learnings"].append({"ticket": t["id"], "path": save_learnings(t, m.group(2))})
+    if not saved["learnings"]:
+        sys.exit("The Coordinator didn't write the learnings in the expected format; see its chat.")
+    print(json.dumps({"reply": reply, "path": saved["learnings"][0]["path"]}))
+
+
+RETRO_QUESTION = ("[Retro from the Coordinator] A short retro on your ticket {id}, at most 10 lines: what went well; "
+                  "what slowed you down or confused you (gaps in the briefing, approvals, tooling, the codebase); what "
+                  "you'd want done differently in the briefing or the process next time; and anything the agent on "
+                  "the next ticket should know. Don't change any files.")
+
+
+def cmd_retro(tickets):
+    """The Coordinator runs a retro with the task agents; saved to retro-<date>.md."""
+    find_task_agents(tickets)
+    coord = load_store(COORD)
+    since = coord.get("last_retro", 0)
+    worked = [t for t in tickets if any((e.get("ts") or 0) > since for e in load_store(t["id"]).get("task", []))]
+    if not worked:
+        sys.exit("Nothing to retro: no task agent has worked on a ticket since the last retro.")
+    voices = []
+    for t in worked:
+        a = t.get("task_agent")
+        if a and a.get("status") in ("idle", "done"):
+            task_note(t["id"], "coordinator", "Retro: " + RETRO_QUESTION.format(id=t["id"]).split("] ", 1)[1])
+            reply, question = agent_turn(tickets, t, a["pane"], RETRO_QUESTION.format(id=t["id"]))
+            voices.append(f"### {t['id']} task agent\n{reply or '(no answer: ' + (question or 'it was busy') + ')'}")
+        else:
+            voices.append(f"### {t['id']} task agent\n(not running: use its conversation and learnings instead)")
+    files = "\n".join(f"- {t['id']}: conversation `task` in {store_path(t['id'])}; briefing {brief_path(t['id'])}; "
+                      f"learnings {learnings_path(t['id']) if os.path.isfile(learnings_path(t['id'])) else '(none yet)'}"
+                      for t in worked)
+    ask = (f"Run the retro for {', '.join(t['id'] for t in worked)}"
+           + (f" (since the last retro, {time.strftime('%Y-%m-%d %H:%M', time.localtime(since))})" if since else "")
+           + ". The task agents' answers:\n\n" + "\n\n".join(voices) + f"\n\nAlso read, for each ticket:\n{files}\n"
+           "and your own conversation: reflect on your part too (briefings, approvals, escalations, merges). Count "
+           "from the conversations: approvals granted and denied, questions escalated to you, questions that went "
+           "to the user.\nWrite it between `RETRO>>>` and `<<<RETRO` with the sections `## Scope`, `## What went "
+           "well`, `## What didn't`, `## The agents' view` (one short paragraph per agent), `## Numbers`, and "
+           "`## Actions` (each: what, who owns it (user, Coordinator, task agents or the plan), and where it gets "
+           "recorded). Propose changes to how agents work; don't change files other than the plan.")
+    reply = coordinator_turn(tickets, ask, "you", f"Retro for {', '.join(t['id'] for t in worked)}.")
+    saved = save_blocks(tickets, reply)
+    if not saved["retro"]:
+        sys.exit("The Coordinator didn't write the retro in the expected format; see its chat.")
+    coord = load_store(COORD)
+    coord["last_retro"] = time.time()
+    save_store(COORD, coord)
+    print(json.dumps({"reply": reply, "path": saved["retro"]}))
 
 
 def cmd_coord(tickets, text, origin=None, brief=None):
@@ -817,7 +1041,8 @@ def cmd_coord(tickets, text, origin=None, brief=None):
             qs = "\n".join(f"- ({q['importance']}) {q['question']}" for q in a.get("questions", []) if isinstance(q, dict))
             notes = (f"\n\nThe ticket's analysis: {a.get('summary', '')} Complexity {a.get('complexity', '?')}."
                      f"\nWork: " + "; ".join(a.get("work", [])) + (f"\nRefinement questions:\n{qs}" if qs else ""))
-        message = f"Brief the task agent for {t['id']}.{(' ' + text) if text else ''}\n\n{ticket_block(t)}{notes}"
+        message = (f"Brief the task agent for {t['id']}.{(' ' + text) if text else ''}\n\n{ticket_block(t)}{notes}"
+                   + past_learnings(t))
         shown = f"Brief {t['id']}'s task agent." + (f" {text}" if text else "")
     elif origin:
         message, shown = f"[From the {origin} task agent]\n{text}", text
@@ -826,16 +1051,27 @@ def cmd_coord(tickets, text, origin=None, brief=None):
     reply = coordinator_turn(tickets, message, origin or "you", shown)
     out = {"reply": reply, "forwards": [{"ticket": i, "text": m} for i, m in FORWARD_RE.findall(reply)],
            "brief": None, "decisions": [{"ticket": i, "decision": d, "text": m} for d, i, m in DECISION_RE.findall(reply)]}
-    m = BRIEF_RE.search(reply)
-    if brief and m:
-        bt = T.find(tickets, brief)
-        path = save_brief(bt, m.group(1))
-        tst = load_store(brief)
+    out.update(save_blocks(tickets, reply, text or ""))
+    out["briefs"], out["starts"] = [], START_RE.findall(reply)
+    ids = {t["id"] for t in tickets}
+    for tid, body in BRIEF_RE.findall(reply):
+        if not tid:  # no ID on the block: the brief request, else the ticket the user named, else the one it's about
+            asked = [i for i in re.findall(T.ID, text or "") if i in ids]
+            named = [i for i in re.findall(T.ID, body) if i in ids]
+            tid = brief or (asked[0] if len(set(asked)) == 1 else None) or \
+                (max(set(named), key=named.count) if named else None)
+        if tid not in ids:
+            continue
+        bt = T.find(tickets, tid)
+        path = save_brief(bt, body)
+        tst = load_store(tid)
         tst.pop("brief", None)
         tst.update(brief_path=path, brief_ts=time.time())
-        save_store(brief, tst)
-        out["brief"] = brief
-        out["brief_text"], out["brief_path"] = read_brief(bt, tst)
+        save_store(tid, tst)
+        text, path = read_brief(bt, tst)
+        out["briefs"].append({"ticket": tid, "text": text, "path": path})
+        if tid == brief:
+            out["brief"], out["brief_text"], out["brief_path"] = tid, text, path
     print(json.dumps(out))
 
 
@@ -923,6 +1159,32 @@ def cmd_merge(tickets, tid):
     print(f"Merged {t['branch']} into {facts['main']} (fast-forward, {facts['ahead']} commit(s)); {facts['main']} is now "
           f"at {head}. {t['id']} is marked done in the plan. The worktree {t.get('worktree')} and its task agent are "
           "still there.")
+
+
+def cmd_pr(tickets, tid, body):
+    """Push the ticket's branch (never main, never forced) and open a pull request for it."""
+    t = T.find(tickets, tid)
+    repo, branch = PLAN["repo"], t.get("branch")
+    if not is_git(repo) or not branch:
+        sys.exit(f"{t['id']} has no branch to push.")
+    if branch in ("main", "master") or not branch.lower().startswith(t["id"].lower() + "/"):
+        sys.exit(f"Refusing to push {branch}: only a ticket's own branch ({t['id'].lower()}/...) is pushed.")
+    code, out = git_in(repo, "push", "-u", "origin", f"{branch}:{branch}")
+    if code:
+        sys.exit(f"Push failed: {out}")
+    res = subprocess.run(["gh", "pr", "view", branch, "--json", "url,state"], capture_output=True, text=True, cwd=repo)
+    if res.returncode == 0:
+        info = json.loads(res.stdout)
+        print(f"Pushed {branch}. A pull request already exists ({info['state'].lower()}): {info['url']}")
+        return
+    title = git_in(repo, "log", "--reverse", "--format=%s", f"main..{branch}")[1].splitlines()
+    title = title[0] if title else f"{t['id']}: {t['title']}"
+    body = body.strip() or f"Refs: {t['id']}"
+    res = subprocess.run(["gh", "pr", "create", "--base", "main", "--head", branch, "--title", title, "--body", body],
+                         capture_output=True, text=True, cwd=repo)
+    if res.returncode:
+        sys.exit(f"Pushed {branch}, but gh couldn't open the pull request: {(res.stderr or res.stdout).strip()}")
+    print(f"Pushed {branch} and opened {res.stdout.strip().splitlines()[-1]}")
 
 
 def cmd_task_start(tickets, tid):
@@ -1083,10 +1345,17 @@ def cmd_task_send(tickets, tid, text, sender):
     else:
         message = text
     task_note(t["id"], sender, text)
+    reply, question = agent_turn(tickets, t, pane, message)
+    print(json.dumps({"reply": reply, "needs_user": question,
+                      "escalations": ESCALATE_RE.findall(reply or "")}))
+
+
+def agent_turn(tickets, t, pane, message):
+    """Send <message> to the task agent, see its turn through (approvals included), note its reply.
+    Returns (reply, question for the user)."""
     question = resolve_approvals(tickets, t, pane)  # a prompt left over from before
     if question:
-        print(json.dumps({"reply": None, "needs_user": question, "escalations": []}))
-        return
+        return None, question
     R = review_py()
     agent = agent_info(pane)
     tpath = R.transcript_path(agent)
@@ -1098,13 +1367,12 @@ def cmd_task_send(tickets, tid, text, sender):
     _, err = herdr_json("agent", "prompt", pane, message)
     if err:
         task_note(t["id"], "error", err)
-        sys.exit(err)
+        return None, err
     time.sleep(1)
     reply, question = finish_turn(tickets, t, pane, tpath, offset, nonce)
     if reply:
         task_note(t["id"], "agent", reply)
-    print(json.dumps({"reply": reply, "needs_user": question,
-                      "escalations": ESCALATE_RE.findall(reply or "")}))
+    return reply, question
 
 
 def cmd_approve(tickets, tid, decision=None, text=""):
@@ -1186,10 +1454,18 @@ def main(argv):
         cmd_coord(tickets, sys.stdin.read().strip(), origin, brief)
     elif cmd == "task-start" and len(argv) > 1:
         cmd_task_start(tickets, argv[1].upper())
+    elif cmd == "learnings" and len(argv) > 1:
+        cmd_learnings(tickets, argv[1].upper())
+    elif cmd == "retro":
+        cmd_retro(tickets)
+    elif cmd == "coord-handoff":
+        cmd_coord_handoff(tickets)
     elif cmd == "mergecheck" and len(argv) > 1:
         cmd_mergecheck(tickets, argv[1].upper())
     elif cmd == "merge" and len(argv) > 1:
         cmd_merge(tickets, argv[1].upper())
+    elif cmd == "pr" and len(argv) > 1:
+        cmd_pr(tickets, argv[1].upper(), sys.stdin.read())
     elif cmd == "approve" and len(argv) > 1:
         decision = opt(argv, "--decision", None, str)
         cmd_approve(tickets, argv[1].upper(), decision.upper() if decision else None, sys.stdin.read().strip() if decision else "")

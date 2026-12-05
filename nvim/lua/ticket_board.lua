@@ -26,6 +26,10 @@
 --   Enter         list: open in the plan · graph: select the ticket under the cursor
 --   o             open in the plan                D / L  diff vs main / lazygit in its worktree
 --   r             reload                          p      switch plan
+--   C             hand the Coordinator over to a fresh session (it catches up from a handoff note)
+--   K             the ticket's key learnings (technical and business): open them, or have the Coordinator
+--                 write them (also happens by itself when a board-run ticket becomes done)
+--   R             run a retro: the Coordinator asks the task agents, then writes retro-<date>.md
 --   q             close (in an input: Esc first)
 
 local M = {}
@@ -134,31 +138,42 @@ end
 local render, render_task, render_coord, render_list, layout_task
 
 local function ticket_busy(id)
-  return B.jobs["a:" .. id] or B.jobs["t:" .. id] or B.jobs["s:" .. id] or B.jobs["ap:" .. id]
+  return B.jobs["a:" .. id] or B.jobs["t:" .. id] or B.jobs["s:" .. id] or B.jobs["ap:" .. id] or B.jobs["k:" .. id]
+end
+
+local LEARNED = "\u{f0eb}" -- a lightbulb (Nerd Font): the ticket has key learnings
+
+local function list_badge(t)
+  local a, badge = nonil((t.notes or {}).analysis), {}
+  if nonil((t.notes or {}).learnings_path) then table.insert(badge, { LEARNED .. " ", "TBBrief" }) end
+  if t.task_agent then
+    local st = t.task_agent.status
+    table.insert(badge, { st == "working" and (SPIN[B.frame] .. " ") or (st == "blocked" and "! " or "⚙ "),
+      st == "blocked" and "TBWarn" or "TBAgent" })
+  elseif ticket_busy(t.id) then
+    table.insert(badge, { SPIN[B.frame] .. " ", "TBAgent" })
+  end
+  if a then table.insert(badge, { " " .. a.complexity .. " ", "TBSize" .. a.complexity }) end
+  return badge
 end
 
 render_list = function()
-  local lines = {}
+  local lines, badges = {}, {}
   for i, t in ipairs(B.data.tickets) do
+    badges[i] = list_badge(t)
+    local room = 0 -- the badges' width on the right, at least 5 so titles line up
+    for _, b in ipairs(badges[i]) do room = room + vim.fn.strdisplaywidth(b[1]) end
+    room = math.max(room, 5)
     local s = string.format(" %s %-4s %s", t.icon, t.id, (t.title:gsub("`", "")))
-    if vim.fn.strdisplaywidth(s) > LIST_W - 5 then s = vim.fn.strcharpart(s, 0, LIST_W - 7) .. "…" end
+    if vim.fn.strdisplaywidth(s) > LIST_W - room then s = vim.fn.strcharpart(s, 0, LIST_W - room - 2) .. "…" end
     lines[i] = s
   end
   put(B.bufs.list, lines)
   for i, t in ipairs(B.data.tickets) do
-    local row, icon_end = i - 1, 1 + #t.icon
+    local row, icon_end, badge = i - 1, 1 + #t.icon, badges[i]
     mark(B.bufs.list, row, 1, icon_end, STATE_HL[t.state] .. "Icon")
     mark(B.bufs.list, row, icon_end + 1, icon_end + 1 + #t.id, "TBTitle")
     if t.state == "done" then mark(B.bufs.list, row, icon_end + 1 + #t.id, #lines[i], "TBDone", 150) end
-    local a, badge = nonil((t.notes or {}).analysis), {}
-    if t.task_agent then
-      local st = t.task_agent.status
-      table.insert(badge, { st == "working" and (SPIN[B.frame] .. " ") or (st == "blocked" and "! " or "⚙ "),
-        st == "blocked" and "TBWarn" or "TBAgent" })
-    elseif ticket_busy(t.id) then
-      table.insert(badge, { SPIN[B.frame] .. " ", "TBAgent" })
-    end
-    if a then table.insert(badge, { " " .. a.complexity .. " ", "TBSize" .. a.complexity }) end
     if #badge > 0 then
       pcall(vim.api.nvim_buf_set_extmark, B.bufs.list, ns, row, 0, { virt_text = badge, virt_text_pos = "right_align" })
     end
@@ -175,7 +190,7 @@ render_list = function()
     table.insert(foot, { { " " .. table.concat(B.data.chain, " → "), "TBTitle" } })
   end
   table.insert(foot, { { "" } })
-  table.insert(foot, { { " ⚙ agent  ! needs you  M size", "TBDim" } })
+  table.insert(foot, { { " ⚙ agent  ! needs you  M size  " .. LEARNED .. " learned", "TBDim" } })
   pcall(vim.api.nvim_buf_set_extmark, B.bufs.list, ns, #lines - 1, 0, { virt_lines = foot })
 end
 
@@ -183,7 +198,8 @@ local function render_ticket(t)
   local lines = { "# " .. t.id .. " — " .. t.title, "", "> " .. t.icon .. " " .. t.summary, "" }
   vim.list_extend(lines, t.body)
   put(B.bufs.ticket, lines)
-  local hint = t.task_agent and "o plan" or "s start agent · o plan"
+  local learned = t.notes and nonil(t.notes.learnings_path)
+  local hint = ((t.task_agent or t.state == "done") and "o plan" or "s start agent · o plan") .. (learned and " · K learnings" or "")
   local room = vim.api.nvim_win_get_width(B.wins.ticket) - #t.id - #hint - 8
   local title = t.title:gsub("`", "")
   if vim.fn.strchars(title) > room then title = vim.fn.strcharpart(title, 0, math.max(1, room - 1)) .. "…" end
@@ -349,7 +365,7 @@ render_coord = function()
     job and { who = job.from or "you", text = job.shown, status = " coordinator is thinking…", started = job.started },
     B.cq, "coord")
   local right = job and (SPIN[B.frame] .. " thinking") or "c message"
-  vim.wo[B.wins.coord].winbar = " %#TBCoord#◆ Coordinator%* · claude%=%#TBDim#" .. right .. " "
+  vim.wo[B.wins.coord].winbar = " %#TBCoord#◆ Coordinator%* · claude%=%#TBDim#" .. right .. " · C new session "
 end
 
 render_task = function(t)
@@ -587,6 +603,28 @@ coord_send = function(msg)
         t.notes = t.notes or {}
         t.notes.brief, t.notes.brief_path = out.brief_text, out.brief_path
       end
+      for _, l in ipairs(out.learnings or {}) do
+        notice("▤ key learnings saved: " .. vim.fn.fnamemodify(l.path, ":~") .. " (K on " .. l.ticket .. ")")
+        if b.by_id[l.ticket] then refresh_notes(l.ticket) end
+      end
+      if nonil(out.retro) then notice("▤ retro saved: " .. vim.fn.fnamemodify(out.retro, ":~")) end
+      for _, br in ipairs(out.briefs or {}) do -- briefings it wrote, saved to the ticket's file
+        local t = b.by_id[br.ticket]
+        if t then
+          t.notes = t.notes or {}
+          t.notes.brief, t.notes.brief_path = br.text, br.path
+          if not msg.brief and t.task_agent then
+            task_send(br.ticket, br.path, "briefing", 0) -- a running agent re-reads it
+          end
+        end
+      end
+      for _, id in ipairs(out.starts or {}) do -- "START T10": hand the ticket to a task agent
+        local t = b.by_id[id]
+        if t and not t.task_agent then
+          notice("▶ starting the " .. id .. " task agent")
+          vim.schedule(function() if alive(b) then start_task(id) end end)
+        end
+      end
       for _, d in ipairs(out.decisions or {}) do
         local t = b.by_id[d.ticket]
         if d.decision ~= "ASK USER" and t and t.task_agent and t.task_agent.status == "blocked" then
@@ -719,6 +757,86 @@ start_task = function(id)
   end })
 end
 
+-- Replace the Coordinator's session with a fresh one that catches up from a handoff note.
+local function handoff()
+  local b = B
+  if b.jobs.c then return vim.notify("The Coordinator is busy; try again when it's done.") end
+  if vim.fn.confirm("Hand over to a new Coordinator session?\nThe current one writes a handoff note, and a fresh one "
+      .. "catches up from it, the plan and the conversation so far.", "&Yes\n&No", 2) ~= 1 then
+    return
+  end
+  b.jobs.c = { started = os.time(), shown = "Hand over to a new Coordinator session." }
+  render_coord()
+  backend({ "coord-handoff" }, nil, function(res)
+    if not alive(b) then return end
+    b.jobs.c = nil
+    if res.code ~= 0 then
+      notice("⚠ " .. err_of(res))
+      render_coord()
+    end
+    refresh_notes(b.cur)
+    if res.code == 0 then vim.notify("New Coordinator session: it has caught up (see its chat).") end
+    if #b.cq > 0 then coord_send(table.remove(b.cq, 1)) end
+  end)
+end
+
+local function open_file(path)
+  vim.cmd("tabnew " .. vim.fn.fnameescape(path))
+  vim.bo.bufhidden = "wipe"
+  vim.keymap.set("n", "q", "<cmd>tabclose<cr>", { buffer = true, nowait = true, silent = true })
+  vim.wo.winbar = "%#TBDim# " .. vim.fn.fnamemodify(path, ":~") .. "%=q back to the board "
+end
+
+-- The ticket's key learnings: open them if written, else have the Coordinator write them.
+local function learnings(id, auto)
+  local b, key = B, "k:" .. id
+  local t = b.by_id[id]
+  local path = t.notes and nonil(t.notes.learnings_path)
+  if path and not auto then return open_file(path) end
+  if b.jobs[key] then return end
+  b.jobs[key] = { started = os.time() }
+  render_list()
+  if not auto then vim.notify("The Coordinator is writing " .. id .. "'s key learnings…") end
+  backend({ "learnings", id }, nil, function(res)
+    if not alive(b) then return end
+    b.jobs[key] = nil
+    local ok, data = pcall(vim.json.decode, res.stdout or "")
+    refresh_notes(id)
+    render_list()
+    if res.code == 0 and ok then
+      vim.notify(id .. "'s key learnings are in " .. vim.fn.fnamemodify(data.path, ":~") .. " (K opens them).")
+    else
+      vim.notify(id .. ": " .. err_of(res), vim.log.levels.ERROR)
+    end
+  end)
+end
+
+local function retro()
+  local b = B
+  if b.jobs.c or b.jobs.retro then return vim.notify("The Coordinator is busy; try again when it's done.") end
+  if vim.fn.confirm("Run a retro?\nThe Coordinator asks each running task agent, reads the tickets' conversations and "
+      .. "learnings, and writes retro-<date>.md.", "&Yes\n&No", 2) ~= 1 then
+    return
+  end
+  b.jobs.retro = { started = os.time() }
+  b.jobs.c = { started = os.time(), shown = "Run a retro with the task agents." }
+  render_coord()
+  backend({ "retro" }, nil, function(res)
+    if not alive(b) then return end
+    b.jobs.retro, b.jobs.c = nil, nil
+    local ok, data = pcall(vim.json.decode, res.stdout or "")
+    refresh_notes(b.cur)
+    if res.code == 0 and ok then
+      vim.notify("Retro saved: " .. vim.fn.fnamemodify(data.path, ":~"))
+      open_file(data.path)
+    else
+      notice("⚠ " .. err_of(res))
+      render_coord()
+    end
+    if #b.cq > 0 then coord_send(table.remove(b.cq, 1)) end
+  end)
+end
+
 local function rebrief(id)
   local t = B.by_id[id]
   coord_send({ brief = id, text = t.task_agent and "Its task agent is already running: write an updated briefing." or "", hop = 0,
@@ -847,8 +965,8 @@ local function set_data(data)
 end
 
 local function reload()
-  local keep = {}
-  for id, t in pairs(B.by_id) do keep[id] = t.notes end
+  local keep, was = {}, {}
+  for id, t in pairs(B.by_id) do keep[id], was[id] = t.notes, t.state end
   local coord = B.data.coordinator
   local data = load(B.plan, graph_width())
   if not data then return end
@@ -857,6 +975,12 @@ local function reload()
     if ticket_busy(id) and keep[id] then t.notes = keep[id] end
   end
   if B.jobs.c then B.data.coordinator = coord end
+  for id, t in pairs(B.by_id) do
+    local n = t.notes or {}
+    if t.state == "done" and was[id] and was[id] ~= "done" and #(n.task or {}) > 0 and not nonil(n.learnings_path) then
+      learnings(id, true) -- worked on through the board and just finished
+    end
+  end
   render_list()
   render_coord()
   select(B.by_id[B.cur] and B.cur or data.tickets[1].id, true)
@@ -932,6 +1056,9 @@ local function keys()
   map(panes, "c", function() focus_input("cinput") end)
   map(panes, "s", function() start_task(B.cur) end)
   map(panes, "b", function() rebrief(B.cur) end)
+  map(panes, "C", handoff)
+  map(panes, "K", function() learnings(B.cur) end)
+  map(panes, "R", retro)
   map(panes, "a", function() analyze(B.cur) end)
   map(panes, "r", reload)
   map(panes, "+", function() set_levels(1) end)

@@ -79,6 +79,11 @@ nvim --headless "+lua print(vim.inspect({pcall(vim.treesitter.language.add, 'pyt
 ls -la ~/.claude/skills/ticket-plan ~/.codex/skills/ticket-plan ~/notes/plans
 python3 ~/.config/tickets/board.py plans                       # JSON list of plans (an empty list is fine)
 
+# Past-learnings search: registered in both agents, and the server answers
+claude mcp get notes-search | grep -i status                   # expect "✔ Connected"
+codex mcp get notes-search | grep approval_mode               # expect "default_tools_approval_mode: approve"
+python3 ~/.config/tickets/notes_search.py search "test"       # matches, or "No past learnings match." (not a traceback)
+
 # Diff colors
 bat --list-themes | grep -i tokyonight                         # expect tokyonight_night
 ~/.local/share/debugpy-venv/bin/python -c "import debugpy; print('debugpy ok')"

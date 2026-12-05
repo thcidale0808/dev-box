@@ -25,10 +25,15 @@ Left: every ticket, with its state, `⚙` if it has a task agent (`!` when that 
 Two kinds of agents:
 
 - **Coordinator** (right column, always visible): Claude Code, one per plan, and the technical lead. It knows the plan, records your decisions in it, briefs task agents and unblocks them. It never implements: it can read code, run the project's checks and edit the plan. Answer the analysis's refinement questions here.
-- **Merging:** tell the Coordinator to merge a ticket. It checks first: fast-forward, a clean worktree, no open `REVIEW:` comments, Accept covered by tests, checks passing, scope. Then it fast-forwards `main` and marks the ticket done, or tells you exactly what blocks the merge and gets the task agent to fix it. It never merges without your go-ahead, and never pushes.
-- **Task agent** (bottom, only for a ticket that has one): Codex in the ticket's worktree, in its own herdr tab, responsible for implementing it. `s` starts it: the Coordinator writes the briefing (or asks you first if a high-importance question is open), then the board creates the worktree and branch, starts Codex and sends it the briefing.
+- **Merging:** tell the Coordinator to merge a ticket. It checks first: fast-forward, a clean worktree, no open `REVIEW:` comments, Accept covered by tests, checks passing, scope. Then it fast-forwards `main` and marks the ticket done, or tells you exactly what blocks the merge and gets the task agent to fix it. It never merges without your go-ahead.
+- **Pull requests:** ask the Coordinator for one. It pushes only that ticket's branch (never `main`, never forced), opens the PR with `gh`, and gives you the URL.
+- **Task agent** (bottom, only for a ticket that has one): Codex in the ticket's worktree, in its own herdr tab, responsible for implementing it. `s` starts it, or ask the Coordinator to hand the ticket over: the Coordinator writes the briefing (or asks you first if a high-importance question is open), then the board creates the worktree and branch, starts Codex and sends it the briefing.
 - **Approvals:** when a task agent stops at a prompt (a commit, a command outside its sandbox), the Coordinator handles it. It re-reads the repo's rules, checks the diff against the ticket's Accept list, runs the tests, then approves or denies with a correction. It never approves anything touching main, pushes or merges: those come to you, and the list shows `!`. Answer it in its chat, and it approves or denies from there.
 - They talk through the board. A task agent's `@coordinator: …` line goes to the Coordinator, and the Coordinator's `→ T8: …` lines go to that task agent. After two hops it's over to you, so they can't loop.
+
+- **Key learnings:** when a ticket worked on through the board becomes done, the Coordinator writes its key learnings (technical, business and product, next time) to `<ID>.learnings.md`. `K` opens them, or writes them if there aren't any yet.
+- **Retro:** `R` has the Coordinator ask each running task agent for a short retro, read the tickets' conversations and learnings, and write `retro-<date>.md`: what went well, what didn't, each agent's view, the numbers, and actions with an owner. The next retro covers only what happened since.
+- **Past learnings feed back in:** every briefing request comes with a search of earlier learnings and retros (all plans), and the Coordinator carries into the briefing only what applies. Both agents also have a `search_learnings` tool: the Coordinator searches before approvals and merges, a task agent when it's stuck. You can use it too: `python3 ~/.config/tickets/notes_search.py search "<terms>"`.
 
 Chats and analyses are kept in `~/notes/tickets/<plan>/`, and each briefing in `<ID>.brief.md` there. The task agent is given only that path, and is told to re-read it when `b` updates it. Task agents need Neovim running inside herdr, and a plan with `repo:`.
 
@@ -46,6 +51,9 @@ Chats and analyses are kept in `~/notes/tickets/<plan>/`, and each briefing in `
 | `o` / `D` / `L` | Open in the plan / diff its branch vs main / lazygit in its worktree |
 | `r` | Reload |
 | `p` | Switch to another plan |
+| `K` | The ticket's key learnings: open them, or have the Coordinator write them |
+| `R` | Run a retro with the agents (saved as `retro-<date>.md`) |
+| `C` | Hand the Coordinator over to a fresh session: the old one writes a handoff note, and the new one catches up from it, the plan and the old conversation (all kept in `~/notes/tickets/<plan>/`) |
 | `q` | Close |
 
 ## Neovim: Python formatting (ruff)
