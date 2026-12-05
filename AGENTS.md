@@ -75,6 +75,10 @@ nvim --headless "+lua require('tickets'); require('review_chat'); print('nvim ok
 nvim --headless "+lua require('nvim-treesitter').install({ 'python', 'lua', 'vim', 'vimdoc', 'markdown', 'markdown_inline' }):wait(300000)" +qa
 nvim --headless "+lua print(vim.inspect({pcall(vim.treesitter.language.add, 'python')}))" +qa 2>&1   # expect { true, true }
 
+# Ticket board: the plan skill is linked for both agents, and the plans folder exists
+ls -la ~/.claude/skills/ticket-plan ~/.codex/skills/ticket-plan ~/notes/plans
+python3 ~/.config/tickets/board.py plans                       # JSON list of plans (an empty list is fine)
+
 # Diff colors
 bat --list-themes | grep -i tokyonight                         # expect tokyonight_night
 ~/.local/share/debugpy-venv/bin/python -c "import debugpy; print('debugpy ok')"
@@ -85,6 +89,7 @@ bat --list-themes | grep -i tokyonight                         # expect tokyonig
 ```bash
 python3 ~/.config/tickets/tickets.py graph                     # dependency graph of the tickets
 python3 ~/.config/tickets/tickets.py current                   # ticket for this branch, or a "none"/picker message
+python3 ~/.config/tickets/board.py check --plan docs/PLAN.md   # plan format check: expect "✓ no problems"
 ```
 
 ## 5. Human-only steps

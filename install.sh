@@ -49,6 +49,8 @@ link delta           "$HOME/.config/delta"
 link bat             "$HOME/.config/bat"
 link herdr/config.toml "$HOME/.config/herdr/config.toml"   # the folder also holds herdr's sessions
 link notes/keys.md   "$HOME/notes/keys.md"
+link skills/ticket-plan "$HOME/.claude/skills/ticket-plan"   # the plan-writing skill, for Claude Code
+link skills/ticket-plan "$HOME/.codex/skills/ticket-plan"    # and for Codex
 
 say "Writing lazygit config (with your home folder filled in)"
 mkdir -p "$LAZYGIT_DIR"
@@ -70,7 +72,7 @@ else
   echo "    already there"
 fi
 
-mkdir -p "$HOME/notes/reviews"
+mkdir -p "$HOME/notes/reviews" "$HOME/notes/plans"
 
 say "Neovim plugins"
 if command -v nvim >/dev/null; then

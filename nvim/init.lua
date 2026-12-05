@@ -213,7 +213,7 @@ require("lazy").setup({
       vim.keymap.set("n", "<leader>gc", builtin.git_commits, { desc = "Git commits" })
       vim.keymap.set("n", "<leader>gs", builtin.git_status, { desc = "Git status (changed files)" })
       -- Tickets from docs/PLAN.md (lua/tickets.lua)
-      vim.keymap.set("n", "<leader>ft", function() require("tickets").pick() end, { desc = "Find tickets" })
+      vim.keymap.set("n", "<leader>ft", function() require("ticket_board").open() end, { desc = "Ticket board" })
       vim.keymap.set("n", "<leader>fT", function() require("tickets").graph() end, { desc = "Ticket dependency graph" })
     end,
   },

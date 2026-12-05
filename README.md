@@ -28,16 +28,25 @@ Running it again is safe. Use `./install.sh --no-brew` to skip Homebrew.
 
 | In this repo | Installed at | What it is |
 |---|---|---|
-| `nvim/` | `~/.config/nvim` | Neovim: plugins, keys, the review chat (`lua/review_chat.lua`) and the ticket picker and graph (`lua/tickets.lua`) |
+| `nvim/` | `~/.config/nvim` | Neovim: plugins, keys, the review chat (`lua/review_chat.lua`) and the ticket board (`lua/ticket_board.lua`, `Space ft`) and graph (`lua/tickets.lua`) |
 | `lazygit/config.yml` | `~/Library/Application Support/lazygit/config.yml` (written, not linked) | lazygit: delta diffs, full-file views, the `X` review menu, `I` tickets |
 | `lazygit-review/` | `~/.config/lazygit-review` | `review.py` (review comments, asking the agent, review chat backend, review log) and `version-view.py` (full-file views) |
-| `tickets/` | `~/.config/tickets` | `tickets.py`: reads `docs/PLAN.md` plus git state for the ticket picker, popup and dependency graph |
+| `tickets/` | `~/.config/tickets` | `tickets.py`: reads `docs/PLAN.md` plus git state for the ticket popup and graph · `board.py`: the ticket board's backend (graph drawing, Codex analysis and chat) |
 | `delta/`, `bat/` | `~/.config/delta`, `~/.config/bat` | Tokyo Night colors for diffs |
 | `herdr/config.toml` | `~/.config/herdr/config.toml` | herdr settings |
 | `notes/keys.md` | `~/notes/keys.md` | Keys cheat sheet |
+| `skills/ticket-plan/` | `~/.claude/skills/ticket-plan`, `~/.codex/skills/ticket-plan` | Skill for Claude Code and Codex: writes a plan of tickets to `~/notes/plans/` in the format the ticket board reads |
 
 Everything except the lazygit config is a symlink into this repo. Editing either side changes the same file: commit here to keep it.
 
 **lazygit is the exception.** Its config can't use `~` or `$HOME` in its menu conditions, so the repo holds a template with `@HOME@`. Edit `lazygit/config.yml` here, then run `./install.sh --no-brew` to write it.
 
-Review logs are written to `~/notes/reviews/<repo>/` and aren't part of this repo.
+Plans (`~/notes/plans/`), review logs (`~/notes/reviews/<repo>/`) and ticket analyses and chats (`~/notes/tickets/<plan>/`) aren't part of this repo.
+
+## Ticket board
+
+1. Ask Claude Code or Codex to plan some work. The `ticket-plan` skill writes `~/notes/plans/<name>.md` and checks it with `board.py check`.
+2. In Neovim, `Space ft` lists the plans; pick one. With no plans it says so and stops.
+3. Browse the tickets: dependency graph, Codex's analysis (work, complexity, risks, refinement questions scored 1–5) and a chat per ticket.
+
+To put a plan that lives in a repo on the board, link it in: `ln -s ~/code/<repo>/docs/PLAN.md ~/notes/plans/<repo>.md`.

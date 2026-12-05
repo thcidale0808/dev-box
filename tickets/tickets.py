@@ -22,7 +22,8 @@ import subprocess
 import sys
 
 PLAN = "docs/PLAN.md"
-HEAD_RE = re.compile(r"^###\s+(T\d+)\s+[—–-]+\s+(.*\S)\s*$")
+ID = r"[A-Z][A-Z0-9]*-?\d+"  # T8, PAY-12, ...
+HEAD_RE = re.compile(rf"^###\s+({ID})\s+[—–-]+\s+(.*\S)\s*$")
 FIELD_RE = re.compile(r"\*\*([^*]+)\*\*:\s*(.*?)(?=\s+·\s+\*\*|$)")
 MARKER_RE = re.compile(r"(#|//|--|<!--|/\*|;)\s*REVIEW:")
 ICON = {"done": "✓", "review": "●", "progress": "◐", "ready": "○", "blocked": "⊘"}
@@ -98,7 +99,7 @@ def parse(text):
         t["status"] = f.get("status", "todo").lower()
         t["owner"] = f.get("owner", "—")
         deps = f.get("depends on", "")
-        t["depends"] = re.findall(r"T\d+", deps.split("(")[0])
+        t["depends"] = re.findall(ID, deps.split("(")[0])
     return tickets
 
 

@@ -13,8 +13,27 @@ In Neovim, `Space` is the leader key.
 | `Ctrl-u` / `Ctrl-d` | Scroll half a page up / down |
 | `:q` / `:wq` / `:bd` | Close the split / save and close / close the file |
 | `Space m` | Toggle Markdown formatting |
-| `Space ft` | Ticket picker (PLAN.md): `Enter` open in plan · `Ctrl-w` switch to its worktree · `Ctrl-d` diff vs main · `Ctrl-g` lazygit there. The preview ends with the ticket's lineage |
+| `Space ft` | Ticket board: pick a plan from `~/notes/plans/`, then its tickets, dependency graph, codex's analysis and a chat (see below) |
 | `Space fT` | Dependency graph, step by step, with what's ready and the longest open chain: `l` lineage of the ticket under the cursor (needs / unblocks) · `g` whole graph · `Enter` open in plan · `q` close |
+
+## Ticket board (`Space ft`)
+
+First pick a plan: the Markdown plans in `~/notes/plans/`, written by the `ticket-plan` skill (ask Claude Code or Codex to plan the work). A plan with `repo:` at the top is tied to that code: the analysis reads it and git branches show what's in progress. Without it, states come from each ticket's `Status`. No plans means no board.
+
+Left: every ticket, with its state and the analysed complexity (`S` `M` `L` `XL`). Moving the cursor shows that ticket on the right: its text, codex's analysis (summary, work, complexity, risks, and refinement questions scored 5 = blocks the work … 1 = nice to know), its dependency graph (what it needs ← ticket → what it unblocks) and a chat with codex about it. The analysis starts by itself when you stay on an open ticket without one; codex only reads the code, it never changes files. The chat continues the analysis session, and `a` re-runs the analysis taking the chat's decisions into account. Kept in `~/notes/tickets/<plan>/`.
+
+| Keys | Action |
+|---|---|
+| `Tab` / `Shift-Tab` | Next / previous pane |
+| `i` | Ask codex about the ticket (`Enter` sends, `Esc` back to the list) |
+| `a` | Analyse the ticket (again) |
+| `+` / `-` | More / fewer upstream levels in the graph |
+| `w` | Whole plan graph / back to this ticket |
+| `Enter` | In the list: open in `PLAN.md` · in the graph: select the ticket under the cursor |
+| `o` / `D` / `L` | Open in `PLAN.md` / diff its branch vs main / lazygit in its worktree |
+| `r` | Reload tickets |
+| `p` | Switch to another plan |
+| `q` | Close |
 
 ## Neovim: Python formatting (ruff)
 
