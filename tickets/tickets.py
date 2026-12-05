@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Ticket reader for docs/PLAN.md, with live state from git and herdr.
+"""Ticket reader for a repo's plan (docs/PLAN.md, or the plan in ~/notes/plans/ with `repo:` set
+to the repo), with live state from git and herdr.
 
 Shared by the lazygit `I` popup and the Neovim ticket picker (Space ft).
 
@@ -59,16 +60,40 @@ def main_worktree():
     return trees[0][0] if trees else git("rev-parse", "--show-toplevel")
 
 
+PLANS_DIR = os.path.expanduser(os.environ.get("TICKET_PLANS_DIR") or "~/notes/plans")
+
+
+def notes_plan(root):
+    """The plan in the plans folder whose front matter says `repo: <root>`, if any."""
+    import glob
+    want = os.path.realpath(root)
+    for path in sorted(glob.glob(os.path.join(PLANS_DIR, "*.md")) + glob.glob(os.path.join(PLANS_DIR, "*", "PLAN.md"))):
+        try:
+            with open(path, encoding="utf-8") as f:
+                head = f.read(2000)
+        except OSError:
+            continue
+        m = re.search(r"^repo:\s*(.+?)\s*$", head.split("\n---", 1)[0], re.M) if head.startswith("---") else None
+        if m and os.path.realpath(os.path.expanduser(m.group(1).strip("\"'"))) == want:
+            return path
+    return None
+
+
 def plan_text():
+    """The repo's plan: docs/PLAN.md in the main worktree, else the plans folder's plan for this repo."""
     root = main_worktree()
+    if not root:
+        sys.exit("Not in a git repository, so there's no plan to read.")
     path = os.path.join(root, PLAN)
-    if os.path.isfile(path):
+    if not os.path.isfile(path):
+        path = notes_plan(root) if root else None
+    if path:
         with open(path, encoding="utf-8") as f:
             return f.read(), path
     text = git("show", f"main:{PLAN}")
     if text:
         return text, None
-    sys.exit(f"No {PLAN} found (looked in {root} and on main).")
+    sys.exit(f"No plan found: no {PLAN} in {root}, and no plan in {PLANS_DIR} with `repo: {root}`.")
 
 
 # ---------------------------------------------------------------------------

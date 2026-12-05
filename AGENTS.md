@@ -67,7 +67,7 @@ grep -c "$HOME/.config/lazygit-review/review.py" "$f"          # expect > 0
 # Scripts run
 python3 -m py_compile ~/.config/lazygit-review/review.py ~/.config/lazygit-review/version-view.py \
   ~/.config/tickets/tickets.py && echo "scripts ok"
-(cd /tmp && python3 ~/.config/tickets/tickets.py)              # expect "No docs/PLAN.md found ..." (not a traceback)
+(cd /tmp && python3 ~/.config/tickets/tickets.py)              # expect "Not in a git repository ..." (not a traceback)
 
 # Neovim starts, plugins installed, custom modules load
 nvim --headless "+Lazy! restore" +qa
