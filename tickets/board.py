@@ -20,6 +20,7 @@ Plans live outside the repos, in ~/notes/plans/ (or $TICKET_PLANS_DIR): one Mark
   board.py mergecheck <ID> --plan P               can the ticket's branch fast-forward into main? (JSON)
   board.py merge <ID> --plan P                    fast-forward main to it and mark the ticket done
   board.py pr <ID> --plan P                       push the ticket's branch and open a pull request (body on stdin)
+  board.py cleanup <ID> --plan P                  after a merge: close the agent's tab, remove the worktree and branch
   board.py agents --plan P                        the task agent of each ticket, and the Coordinator chat (JSON)
   board.py approve <ID> --plan P [--decision APPROVE|DENY]   resolve the agent's approval prompt
                                                   (the Coordinator decides unless --decision is given;
@@ -763,6 +764,8 @@ Merging (you're the technical lead): you decide whether a ticket's branch can go
 
 Pull requests: when the user asks for one, run `{merge_cmd('pr', '<ID>')}` with the PR body on stdin (`<<'EOF'` … `EOF`): what the ticket delivers, how it was verified, `Refs: <ID>`. It pushes only that ticket's branch (never main, never forced) and opens the PR, titled with the branch's first commit subject; give the user the URL it prints. Check on a PR with `gh pr view <branch>` and `gh pr checks <branch>`. When the user prefers merging on GitHub, note the PR in the ticket's Notes and mark the ticket done once it's merged.
 
+Cleaning up: when the user asks to clean up a merged ticket, run `{merge_cmd('cleanup', '<ID>')}` for each one. It closes the task agent's herdr tab, removes the worktree (`git worktree remove`, never forced), deletes the local branch (`git branch -d`, only if it's in main) and drops the agent's Codex profile. It refuses an unmerged branch, a worktree with uncommitted or untracked files, or an agent still working, and says why: report that, and say what would fix it. Write the ticket's key learnings first if it has none and a retro hasn't covered it yet, since the agent's tab is about to close. Pushing main and deleting remote branches stay with the user: say so instead of printing commands for them.
+
 Approvals: task agents run in a sandbox, so some actions stop at an approval prompt in their tab (most often a git commit, since the sandbox protects .git). You decide these. A message "[Approval request from the <ID> task agent]" shows you the agent's screen. Check before you answer:
 - Always re-read the worktree's CLAUDE.md or AGENTS.md first: the rules may have changed since the briefing, and the current files win over what you remember.
 - A commit: look at the worktree's diff (`git -C <worktree> diff HEAD` and `git -C <worktree> status`), check it against the ticket's Accept list, run the project's checks yourself (its test and lint commands from CLAUDE.md or AGENTS.md, inside the worktree), and check the commit message follows the repo's rules. Approve only if all of that holds; otherwise deny and say exactly what to fix.
@@ -830,6 +833,7 @@ def run_coordinator(prompt, session):
                f"Bash(python3 {os.path.realpath(__file__)} mergecheck *)",
                f"Bash(python3 {os.path.realpath(__file__)} merge *)",
                f"Bash(python3 {os.path.realpath(__file__)} pr *)",
+               f"Bash(python3 {os.path.realpath(__file__)} cleanup *)",
                "mcp__notes-search__search_learnings"]  # past learnings and retros, read-only
     dirs = {os.path.dirname(plan_file), os.path.dirname(os.path.abspath(PLAN["path"])),
             os.path.dirname(store_path(COORD))}  # briefings, handoff notes, the conversation log
@@ -1158,7 +1162,7 @@ def cmd_merge(tickets, tid):
     head = git_in(PLAN["repo"], "log", "-1", "--format=%h %s")[1]
     print(f"Merged {t['branch']} into {facts['main']} (fast-forward, {facts['ahead']} commit(s)); {facts['main']} is now "
           f"at {head}. {t['id']} is marked done in the plan. The worktree {t.get('worktree')} and its task agent are "
-          "still there.")
+          "still there; clean them up with `cleanup` once the user asks.")
 
 
 def cmd_pr(tickets, tid, body):
@@ -1185,6 +1189,74 @@ def cmd_pr(tickets, tid, body):
     if res.returncode:
         sys.exit(f"Pushed {branch}, but gh couldn't open the pull request: {(res.stderr or res.stdout).strip()}")
     print(f"Pushed {branch} and opened {res.stdout.strip().splitlines()[-1]}")
+
+
+def task_profile(t):
+    """The Codex profile (name, file) that holds the ticket's task-agent role."""
+    name = "board-" + re.sub(r"[^a-z0-9]+", "-", f"{PLAN['name']}-{t['id']}".lower()).strip("-")
+    home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+    return name, os.path.join(home, f"{name}.config.toml")
+
+
+def cmd_cleanup(tickets, tid):
+    """After a merge: close the task agent's tab, remove the worktree and the local branch, drop its profile.
+    Only what's safe: the branch must be in main, the worktree clean, the agent not working. Nothing is forced,
+    nothing is pushed or deleted on the remote."""
+    t = T.find(tickets, tid)
+    repo, branch, worktree = PLAN["repo"], t.get("branch"), t.get("worktree")
+    if not is_git(repo):
+        sys.exit("This plan isn't tied to a git repository.")
+    if not branch and not worktree:
+        sys.exit(f"Nothing to clean up: {t['id']} has no branch or worktree.")
+    base = "main" if git_in(repo, "rev-parse", "--verify", "-q", "main")[0] == 0 else "master"
+    problems = []
+    if branch and git_in(repo, "merge-base", "--is-ancestor", branch, base)[0] != 0:
+        ahead = git_in(repo, "rev-list", "--count", f"{base}..{branch}")[1]
+        problems.append(f"{branch} isn't merged into {base} ({ahead} commit(s) not in {base}): merge it first")
+    if worktree and os.path.isdir(worktree):
+        dirty = [ln for ln in git_in(worktree, "status", "--porcelain")[1].splitlines() if ln.strip()]
+        if dirty:
+            problems.append(f"the worktree {worktree} has uncommitted or untracked files: "
+                            + ", ".join(ln[3:] for ln in dirty[:8]) + (" …" if len(dirty) > 8 else ""))
+    find_task_agents(tickets)
+    agent = t.get("task_agent")
+    if agent and agent.get("status") == "working":
+        problems.append(f"its task agent (pane {agent['pane']}) is still working")
+    if problems:
+        sys.exit(f"Not cleaned up ({t['id']}):\n- " + "\n- ".join(problems))
+
+    done, notes = [], []
+    if agent:
+        tabs, _ = herdr_json("tab", "list")
+        tab = next((x for x in (tabs or {}).get("tabs", []) if x.get("tab_id") == agent.get("tab")), None)
+        if tab and tab.get("label") == f"{t['id']} task" and tab.get("pane_count") == 1:
+            _, err = herdr_json("tab", "close", tab["tab_id"])
+            if err:
+                sys.exit(f"Not cleaned up: couldn't close the task agent's tab {tab['tab_id']}: {err}")
+            done.append(f"closed the task agent's herdr tab ({tab['tab_id']})")
+        else:
+            notes.append(f"left the task agent's pane {agent['pane']} open: its tab isn't the board's \"{t['id']} task\" "
+                         "tab with only that pane")
+    if worktree and os.path.isdir(worktree):
+        code, out = git_in(repo, "worktree", "remove", worktree)
+        if code:
+            sys.exit(f"Stopped after: {'; '.join(done) or 'nothing'}. git worktree remove failed: {out}")
+        done.append(f"removed the worktree {worktree}")
+    if branch and git_in(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")[0] == 0:
+        code, out = git_in(repo, "branch", "-d", branch)
+        if code:
+            sys.exit(f"Stopped after: {'; '.join(done)}. git branch -d failed: {out}")
+        done.append(f"deleted the local branch {branch} (it's in {base})")
+        if git_in(repo, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}")[0] == 0:
+            notes.append(f"origin/{branch} is still on the remote; deleting it is the user's call")
+    _, profile = task_profile(t)
+    if os.path.isfile(profile):
+        os.remove(profile)
+        done.append("removed its Codex profile")
+    if not os.path.isfile(learnings_path(t["id"])):
+        notes.append(f"{t['id']} has no key learnings yet; they can still be written from its conversation and commits")
+    print(f"Cleaned up {t['id']}: " + "; ".join(done or ["nothing was left"]) + "."
+          + "".join(f"\nNote: {n}." for n in notes))
 
 
 def cmd_task_start(tickets, tid):
@@ -1222,9 +1294,8 @@ def cmd_task_start(tickets, tid):
     pane = tab["root_pane"]["pane_id"]
     # The role goes in a Codex profile: herdr types the start command into a shell, which caps a line
     # at 1024 bytes, too short for the role itself.
-    profile = "board-" + re.sub(r"[^a-z0-9]+", "-", f"{PLAN['name']}-{t['id']}".lower()).strip("-")
-    codex_home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
-    with open(os.path.join(codex_home, f"{profile}.config.toml"), "w", encoding="utf-8") as f:
+    profile, profile_file = task_profile(t)
+    with open(profile_file, "w", encoding="utf-8") as f:
         f.write("# Written by the ticket board (board.py): the task agent's role for this ticket.\n")
         f.write("developer_instructions = " + json.dumps(task_role(t, worktree, branch), ensure_ascii=False) + "\n")
     _, err = herdr_json("agent", "start", f"codex-{t['id'].lower()}", "--kind", "codex", "--pane", pane,
@@ -1464,6 +1535,8 @@ def main(argv):
         cmd_mergecheck(tickets, argv[1].upper())
     elif cmd == "merge" and len(argv) > 1:
         cmd_merge(tickets, argv[1].upper())
+    elif cmd == "cleanup" and len(argv) > 1:
+        cmd_cleanup(tickets, argv[1].upper())
     elif cmd == "pr" and len(argv) > 1:
         cmd_pr(tickets, argv[1].upper(), sys.stdin.read())
     elif cmd == "approve" and len(argv) > 1:

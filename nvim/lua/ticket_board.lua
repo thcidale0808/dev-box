@@ -523,6 +523,7 @@ local function refresh_notes(id, done)
     if not ok then return end
     if b.by_id[id] then b.by_id[id].notes = data.notes end
     if not b.jobs.c then b.data.coordinator = data.coordinator end
+    render_list() -- its badges (the learned lightbulb) come from the notes
     render()
     render_coord()
     if done then done() end
@@ -801,6 +802,10 @@ local function learnings(id, auto)
     if not alive(b) then return end
     b.jobs[key] = nil
     local ok, data = pcall(vim.json.decode, res.stdout or "")
+    if res.code == 0 and ok and b.by_id[id] then -- show the lightbulb now; the full notes follow
+      b.by_id[id].notes = b.by_id[id].notes or {}
+      b.by_id[id].notes.learnings_path = data.path
+    end
     refresh_notes(id)
     render_list()
     if res.code == 0 and ok then
