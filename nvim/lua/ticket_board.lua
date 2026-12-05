@@ -337,6 +337,9 @@ local function render_chat(buf, win, entries, labels, pending, queued, spin_key)
   end
   if valid(win) and vim.api.nvim_get_current_win() ~= win then
     pcall(vim.api.nvim_win_set_cursor, win, { math.max(1, #lines), 0 })
+    -- the newest line at the bottom, so the pane is full of conversation (a newly opened window can
+    -- otherwise end up scrolled with the last line at the top)
+    pcall(vim.api.nvim_win_call, win, function() vim.cmd("normal! zb") end)
   end
 end
 
@@ -404,9 +407,11 @@ render_task = function(t)
   render_chat(B.bufs.task, B.wins.task, entries, labels, pending, B.tq[t.id], "task")
   local a = t.task_agent
   local state = a and (a.status == "blocked" and (B.asked[t.id] and "%#TBWarn#needs you (see the Coordinator)%*"
-    or "%#TBWarn#waiting for an approval%*") or esc(a.status or "?")) or "starting"
+    or "%#TBWarn#waiting for an approval%*") or esc(a.status or "?"))
+    or (start and "starting") or "%#TBDim#not running · conversation kept%*"
+  local keys = (a or start) and "i message · b re-brief · s its tab" or (t.state == "done" and "K learnings" or "s start a new agent")
   vim.wo[B.wins.task].winbar = " %#TBAgent#⚙ Task agent%* · " .. esc(t.id) .. " · codex · " .. state
-    .. "%=%#TBDim#i message · b re-brief · s its tab "
+    .. "%=%#TBDim#" .. keys .. " "
 end
 
 local function render_spinners()
@@ -431,7 +436,7 @@ render = function()
 end
 
 -- ---------------------------------------------------------------------------
--- Task pane: shown while the selected ticket has a task agent (or one is starting)
+-- Task pane: the ticket's task-agent conversation; the message box only while an agent is running
 -- ---------------------------------------------------------------------------
 
 local function win_opts(win, o)
@@ -449,22 +454,32 @@ end
 
 layout_task = function()
   local t = cur()
-  local show = t and (t.task_agent ~= nil or B.jobs["s:" .. t.id] ~= nil)
+  -- live: an agent is running (or starting), so it can be messaged. The conversation stays visible after
+  -- its agent is gone (e.g. cleaned up), read-only: it's kept in the ticket's notes.
+  local live = t and (t.task_agent ~= nil or B.jobs["s:" .. t.id] ~= nil)
+  local show = live or (t and #((t.notes or {}).task or {}) > 0)
+  local here = vim.api.nvim_get_current_win()
   if show and not valid(B.wins.task) then
     B.wins.task = vim.api.nvim_open_win(B.bufs.task, false, { split = "below", win = B.wins.graph })
-    B.wins.tinput = vim.api.nvim_open_win(B.bufs.tinput, false, { split = "below", win = B.wins.task })
     win_opts(B.wins.task, { wrap = true })
+  end
+  if live and not valid(B.wins.tinput) then
+    B.wins.tinput = vim.api.nvim_open_win(B.bufs.tinput, false, { split = "below", win = B.wins.task })
     win_opts(B.wins.tinput, { wrap = true, fixh = true })
     vim.wo[B.wins.tinput].winbar = "%#TBDim# Enter send to the task agent · Tab next pane · Esc back to the list "
     vim.api.nvim_win_set_height(B.wins.tinput, 2)
-  elseif not show and valid(B.wins.task) then
-    if vim.api.nvim_get_current_win() == B.wins.task or vim.api.nvim_get_current_win() == B.wins.tinput then
+  elseif not live and valid(B.wins.tinput) then
+    if here == B.wins.tinput then
       vim.cmd("stopinsert")
       vim.api.nvim_set_current_win(B.wins.list)
     end
     pcall(vim.api.nvim_win_close, B.wins.tinput, true)
+    B.wins.tinput = nil
+  end
+  if not show and valid(B.wins.task) then
+    if vim.api.nvim_get_current_win() == B.wins.task then vim.api.nvim_set_current_win(B.wins.list) end
     pcall(vim.api.nvim_win_close, B.wins.task, true)
-    B.wins.task, B.wins.tinput = nil, nil
+    B.wins.task = nil
   end
   if valid(B.wins.graph) and t then
     if show then vim.api.nvim_win_set_height(B.wins.graph, graph_height(t)) end
@@ -1028,7 +1043,7 @@ end
 
 local function focus_input(name)
   if name == "tinput" and not valid(B.wins.tinput) then
-    return vim.notify(B.cur .. " has no task agent yet. Press s to start one.")
+    return vim.notify(B.cur .. " has no task agent running. Press s to start one.")
   end
   vim.api.nvim_set_current_win(B.wins[name])
   vim.cmd("startinsert!")
