@@ -21,6 +21,7 @@ Running it again is safe. Use `./install.sh --no-brew` to skip Homebrew.
 
 ### Then, by hand
 
+- **Claude Code**: install it and log in (`claude`). It's the board's Coordinator.
 - **Codex**: run `codex` once and log in. The review chat talks to the Codex agent running in each worktree.
 - **Workspaces**: to switch Spaces with `Ctrl 1…9`, create the Spaces (`Ctrl ↑`, then `+`), then tick *Switch to Desktop N* in System Settings → Keyboard → Keyboard Shortcuts… → Mission Control.
 
@@ -47,6 +48,7 @@ Plans (`~/notes/plans/`), review logs (`~/notes/reviews/<repo>/`) and ticket ana
 
 1. Ask Claude Code or Codex to plan some work. The `ticket-plan` skill writes `~/notes/plans/<name>.md` and checks it with `board.py check`.
 2. In Neovim, `Space ft` lists the plans; pick one. With no plans it says so and stops.
-3. Browse the tickets: dependency graph, Codex's analysis (work, complexity, risks, refinement questions scored 1–5) and a chat per ticket.
+3. Browse the tickets: dependency graph and Codex's analysis (work, complexity, risks, refinement questions scored 1–5).
+4. Work them with two kinds of agents. The **Coordinator** (Claude Code, one per plan, always visible) knows the plan, records decisions, briefs and unblocks; it never implements. A **task agent** (Codex in the ticket's worktree and its own herdr tab) implements one ticket from the Coordinator's briefing. `s` starts one. Task agents need Neovim running inside herdr.
 
 To put a plan that lives in a repo on the board, link it in: `ln -s ~/code/<repo>/docs/PLAN.md ~/notes/plans/<repo>.md`.

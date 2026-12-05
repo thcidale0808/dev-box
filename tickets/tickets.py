@@ -121,7 +121,9 @@ def parse(text):
         while t["body"] and not t["body"][-1].strip():
             t["body"].pop()
         f = t["fields"]
-        t["status"] = f.get("status", "todo").lower()
+        status = f.get("status", "todo").lower().strip()
+        m = re.match(r"(todo|in progress|in review|done)\b", status)  # tolerate "done (merged …)"
+        t["status"] = m.group(1) if m else status
         t["owner"] = f.get("owner", "—")
         deps = f.get("depends on", "")
         t["depends"] = re.findall(ID, deps.split("(")[0])

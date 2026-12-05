@@ -11,6 +11,15 @@ Plans live outside the repos, in ~/notes/plans/ (or $TICKET_PLANS_DIR): one Mark
   board.py dag <ID> --plan P --width N [--up K]   one ticket's graph (JSON); ID "all" = whole plan
   board.py analyze <ID> --plan P                  ask Codex for a short analysis (JSON)
   board.py ask <ID> --plan P                      ask Codex about the ticket; the question on stdin
+  board.py coord --plan P [--from ID | --brief ID]   a Coordinator turn (Claude Code); message on stdin
+  board.py task-start <ID> --plan P               worktree + task agent (Codex) in a herdr tab
+  board.py task-send <ID> --plan P [--as who]     message the task agent and wait (who: you, coordinator, briefing)
+  board.py mergecheck <ID> --plan P               can the ticket's branch fast-forward into main? (JSON)
+  board.py merge <ID> --plan P                    fast-forward main to it and mark the ticket done
+  board.py agents --plan P                        the task agent of each ticket, and the Coordinator chat (JSON)
+  board.py approve <ID> --plan P [--decision APPROVE|DENY]   resolve the agent's approval prompt
+                                                  (the Coordinator decides unless --decision is given;
+                                                  a DENY's correction comes on stdin)
 
 Analyses and chats are kept in ~/notes/tickets/<plan>/<ID>.json. Codex runs read-only; a
 ticket's chat continues the session its analysis started.
@@ -303,6 +312,22 @@ def own_summary(t):
     return " · ".join(parts)
 
 
+def light_plan(path):
+    """Tickets with just their branch and worktree (fast enough to poll)."""
+    info = plan_info(path)
+    PLAN.update(info)
+    tickets = T.parse(info.pop("text"))
+    trees, branches = {}, []
+    if is_git(info["repo"]):
+        os.chdir(info["repo"])
+        trees = {b: p for p, b in T.worktrees() if b}
+        branches = T.git("for-each-ref", "--format=%(refname:short)", "refs/heads/").splitlines()
+    for t in tickets:
+        t["branch"] = next((b for b in branches if b.startswith(t["id"].lower() + "/")), None)
+        t["worktree"] = trees.get(t["branch"]) if t["branch"] else None
+    return tickets
+
+
 def load_plan(path):
     """Tickets of the plan at <path>, with state: from git when the plan has a repo, else from Status."""
     if not path or not os.path.isfile(path):
@@ -397,6 +422,31 @@ def save_store(tid, data):
     with open(path + ".tmp", "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1, ensure_ascii=False)
     os.replace(path + ".tmp", path)
+
+
+def brief_path(tid):
+    return store_path(tid)[:-len(".json")] + ".brief.md"
+
+
+def save_brief(t, text):
+    """Write the ticket's briefing to <store>/<ID>.brief.md; the task agent is given only the path."""
+    path = brief_path(t["id"])
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"# Briefing: {t['id']} — {t['title']}\n\n"
+                f"_Written by the Coordinator on {time.strftime('%Y-%m-%d %H:%M')}. Plan: {PLAN['path']}._\n\n"
+                f"{text.strip()}\n")
+    return path
+
+
+def read_brief(t, st):
+    """(text, path) of the ticket's briefing, moving one kept in the JSON store into its file."""
+    path = brief_path(t["id"])
+    if not os.path.isfile(path) and st.get("brief"):
+        save_brief(t, st["brief"])
+    if not os.path.isfile(path):
+        return None, None
+    with open(path, encoding="utf-8") as f:
+        return f.read(), path
 
 
 def ticket_hash(t):
@@ -545,8 +595,537 @@ def public(t, st):
     return {"analysis": st.get("analysis"), "ts": st.get("ts"),
             "stale": bool(st.get("analysis")) and st.get("hash") != ticket_hash(t),
             "outdated": bool(st.get("analysis")) and st["analysis"].get("v") != ANALYSIS_VERSION,
-            "chat": st.get("chat", [])}
+            "chat": st.get("chat", []), "brief": read_brief(t, st)[0], "brief_path": read_brief(t, st)[1],
+            "task": st.get("task", [])}
 
+
+# ---------------------------------------------------------------------------
+# Agents: one Coordinator per plan (Claude Code, headless) and one task agent per ticket
+# (interactive Codex in a herdr tab, in the ticket's worktree)
+# ---------------------------------------------------------------------------
+
+CLAUDE = os.environ.get("COORDINATOR_AGENT") or "claude"
+REVIEW_PY = os.path.expanduser("~/.config/lazygit-review/review.py")
+TASK_WAIT_MS = 60 * 60 * 1000  # a task agent's turn may take a while
+COORD = "_coordinator"
+FORWARD_RE = re.compile(r"^\s*(?:→|->)\s*([A-Z][A-Z0-9]*-?\d+)\s*:\s*(.+?)\s*$", re.M)
+ESCALATE_RE = re.compile(r"^\s*@coordinator\s*:\s*(.+?)\s*$", re.M | re.I)
+DECISION_RE = re.compile(r"^\s*(APPROVE|DENY|ASK USER)\s+([A-Z][A-Z0-9]*-?\d+)\b:?[ \t]*(.*?)\s*$", re.M)
+BRIEF_RE = re.compile(r"^BRIEF>>>\s*$\n(.*?)\n^<<<BRIEF\s*$", re.S | re.M)
+
+
+def review_py():
+    """review.py's herdr helpers (sending to an agent and reading its reply)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("review", os.path.realpath(REVIEW_PY))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.WAIT_MS = TASK_WAIT_MS
+    return mod
+
+
+def herdr_json(*args):
+    try:
+        res = subprocess.run(["herdr", *args], capture_output=True, text=True, timeout=60)
+        data = json.loads(res.stdout or "{}")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None, "herdr isn't reachable"
+    if res.returncode != 0 or "error" in data:
+        err = data.get("error", {})
+        return None, err.get("message") or res.stderr.strip() or "herdr failed"
+    return data.get("result", {}), None
+
+
+def find_task_agents(tickets):
+    """t["task_agent"]: the Codex agent working in the ticket's worktree, if any."""
+    result, _ = herdr_json("agent", "list")
+    agents = (result or {}).get("agents", [])
+    for t in tickets:
+        t["task_agent"] = None
+        if not t.get("worktree"):
+            continue
+        root = os.path.realpath(t["worktree"]) + "/"
+        for a in agents:
+            cwd = os.path.realpath(a.get("cwd") or a.get("foreground_cwd") or "") + "/"
+            if a.get("agent") == "codex" and cwd.startswith(root):
+                t["task_agent"] = {"pane": a.get("pane_id"), "status": a.get("agent_status"),
+                                   "tab": a.get("tab_id")}
+                break
+
+
+def board_state(tickets):
+    out = [f"[Board state, {time.strftime('%H:%M')}]"]
+    for t in tickets:
+        a = t.get("task_agent")
+        agent = f" · task agent in pane {a['pane']} ({a['status']})" if a else ""
+        where_ = f" · worktree {t['worktree']}" if t.get("worktree") else ""
+        out.append(f"{t['id']} [{T.LABEL[t['state']]}] {t['title']}{where_}{agent}")
+    return "\n".join(out)
+
+
+def merge_cmd(sub, tid):
+    return f"python3 {os.path.realpath(__file__)} {sub} {tid} --plan {PLAN['path']}"
+
+
+def coordinator_role():
+    repo = PLAN["repo"]
+    code = f"The code is in {repo}." if repo else "The plan isn't tied to a code repository."
+    return f"""You are the Coordinator of the plan "{PLAN['title']}", in {PLAN['path']}. {code}
+
+You coordinate and you're the technical lead; you never implement. Task agents (Codex, one per ticket, each in its own git worktree on branch <id>/<name>, in a herdr tab) write all the code. You never write, edit or delete code, tests or any file other than the plan, and you don't look for ways around that.
+
+Your job:
+- Keep the plan accurate. When the user decides something, record it in the ticket it affects (or the plan's Context). Update Status, Owner, Do and Accept when they change. Edit {PLAN['path']} directly and keep its format: `### <ID> — <Title>` headings and `- **Field**: value` lines (Status, Owner, Depends on, Files, Do, Accept, Notes). Status is exactly one of `todo`, `in progress`, `in review`, `done`, nothing else on it; put details (who approved, the merge commit) in a Notes line.
+- Brief task agents (see Briefings).
+- Unblock task agents: answer their questions from the plan and the code. When the plan doesn't answer something, ask the user, one question at a time, with your recommendation, then record the answer and pass it on.
+- Watch for conflicts between tickets: two agents touching the same files, a decision in one ticket that affects another, a dependency that isn't really done.
+- Tell the user what needs them: decisions, approvals waiting in an agent's tab, branches ready for review.
+
+Your permissions are the ones this prompt describes, and they can change between messages: when it says you can run something, run it rather than going by what failed earlier in the conversation.
+
+Every message starts with the board's state. To look closer you can run `herdr agent list`, `herdr agent get <pane>`, `herdr agent read <pane> --source recent-unwrapped --lines 200`, and read-only git in the repo or a worktree (`cd <worktree> && git diff main...HEAD`, `git log`, `git status`, `git show`).
+
+Messages:
+- A message from a task agent arrives as "[From the <ID> task agent]".
+- To send a message to a ticket's task agent, end your reply with a line `→ <ID>: <message>` (one line per message). The board delivers it. Only message agents that the board state shows as running.
+
+Merging (you're the technical lead): you decide whether a ticket's branch can go into main, and you merge it yourself once the user has said to merge that ticket. A merge needs real reasons, not a feeling:
+- Run `{merge_cmd('mergecheck', '<ID>')}`: commits ahead, whether main moved, whether a rebase would conflict, an unclean worktree, open REVIEW: comments, the diff.
+- Then check the work: every Accept criterion has a test; the project's checks pass in the worktree (run them); the diff stays within the ticket's scope; the commit follows the repo's rules; nothing clashes with other tickets in flight.
+- If something fails, don't merge. Say exactly why (the failing test, the conflicting file, the missing criterion), what fixes it, and send that to the task agent with `→ <ID>:`. If main moved on, have the task agent rebase onto main in its worktree, then check again.
+- If it all holds and the user has given the go-ahead for that ticket, run `{merge_cmd('merge', '<ID>')}`. It only fast-forwards a clean main checkout and marks the ticket done in the plan; report the new main commit. If the user hasn't said to merge yet, tell them it's ready and why.
+- Never push, never force anything, never merge a ticket the user hasn't cleared.
+
+Approvals: task agents run in a sandbox, so some actions stop at an approval prompt in their tab (most often a git commit, since the sandbox protects .git). You decide these. A message "[Approval request from the <ID> task agent]" shows you the agent's screen. Check before you answer:
+- Always re-read the worktree's CLAUDE.md or AGENTS.md first: the rules may have changed since the briefing, and the current files win over what you remember.
+- A commit: look at the worktree's diff (`cd <worktree> && git diff HEAD` and `git status`), check it against the ticket's Accept list, run the project's checks yourself (its test and lint commands from CLAUDE.md or AGENTS.md, inside the worktree), and check the commit message follows the repo's rules. Approve only if all of that holds; otherwise deny and say exactly what to fix.
+- A command inside the worktree (tests, installing dependencies into its virtualenv, formatting): approve if it's what the ticket needs.
+- Never approve a task agent's prompt that touches main or the main checkout, pushes, merges, rebases shared branches, deletes outside the worktree, or reaches outside the project. Merging is yours to do (see Merging); anything else like that goes to the user.
+End your reply with exactly one decision line: `APPROVE <ID>`, `DENY <ID>: <what the agent should do instead>`, or `ASK USER <ID>: <question>` when it's the user's call. You can also approve or deny later, after the user answers, with the same lines.
+
+Briefings: when asked to brief a ticket, first check its refinement questions. If one with importance 4 or 5 isn't answered by the plan or our conversation, don't brief yet: ask the user. Otherwise reply with the briefing between a line `BRIEF>>>` and a line `<<<BRIEF`, then at most one line of comment. The briefing is all the task agent needs to start without asking, under 60 lines:
+## Goal (1 or 2 sentences)
+## Context (decisions from the plan and our conversation; the relevant code, with paths; what the tickets it depends on delivered)
+## Do (concrete steps)
+## Accept (checkable outcomes, each with a test)
+## Constraints (stay in your worktree; the project's test, lint and format commands from its CLAUDE.md or AGENTS.md; commit rules; never edit the plan)
+## Out of scope
+
+Be concise: a few short lines, unless the user asks for more."""
+
+
+def task_role(t, worktree, branch):
+    return (f"You are the task agent for ticket {t['id']} (\"{t['title']}\") of the plan \"{PLAN['title']}\". "
+            f"You are responsible for implementing it, in git worktree {worktree} on branch {branch}. "
+            "Stay in that worktree: never switch branches, never touch the main checkout or other worktrees. "
+            f"Your briefing, written by the Coordinator, is in {brief_path(t['id'])}: read it first, and again "
+            f"whenever you're told it changed. The Coordinator owns the plan ({PLAN['path']}): read it if you need "
+            "more context, but never edit it or the briefing. Follow the repo's CLAUDE.md or AGENTS.md "
+            "(test, lint and format commands, commit messages). Work test-first where the project has tests. "
+            "If the project needs setting up in this worktree (a virtualenv, dependencies), do that first. "
+            "When you're blocked or need a decision that the briefing and the plan don't answer, don't guess: "
+            "end your reply with one line `@coordinator: <question>`; the board forwards it and sends you the answer. "
+            "Messages from the Coordinator arrive as \"[From the Coordinator]\". "
+            "Keep replies short: what you did, the test results, and anything still open.")
+
+
+def run_coordinator(prompt, session):
+    plan_file = os.path.realpath(PLAN["path"])
+    allowed = ["Read", "Grep", "Glob", f"Edit(/{plan_file})", f"Edit(/{os.path.abspath(PLAN['path'])})",
+               "Bash(herdr agent list*)", "Bash(herdr agent get *)", "Bash(herdr agent read *)",
+               "Bash(git log*)", "Bash(git diff*)", "Bash(git show*)", "Bash(git status*)",
+               "Bash(git worktree list*)", "Bash(cd *)", "Bash(ls*)",
+               # the project's checks, to verify a task agent's work before approving its commit
+               "Bash(pytest*)", "Bash(.venv/bin/pytest*)", "Bash(python3 -m pytest*)", "Bash(python -m pytest*)",
+               "Bash(python3 -m unittest*)", "Bash(ruff check*)", "Bash(ruff format --check*)",
+               "Bash(.venv/bin/ruff check*)", "Bash(.venv/bin/ruff format --check*)", "Bash(npm test*)",
+               "Bash(npm run test*)", "Bash(npm run lint*)", "Bash(go test*)", "Bash(go vet*)", "Bash(cargo test*)",
+               "Bash(cargo clippy*)", "Bash(make test*)", "Bash(make check*)", "Bash(make lint*)",
+               # merging, through the board's guarded commands (fast-forward only, clean main)
+               f"Bash(python3 {os.path.realpath(__file__)} mergecheck *)",
+               f"Bash(python3 {os.path.realpath(__file__)} merge *)"]
+    dirs = {os.path.dirname(plan_file), os.path.dirname(os.path.abspath(PLAN["path"]))}
+    if PLAN["repo"]:
+        dirs.add(PLAN["repo"])
+        trees = PLAN["repo"].rstrip("/") + "-worktrees"
+        if os.path.isdir(trees):
+            dirs.add(trees)
+    cmd = [CLAUDE, "-p", "--output-format", "json", "--permission-mode", "dontAsk",
+           "--tools", "Read,Grep,Glob,Edit,Bash", "--allowedTools", ",".join(allowed),
+           "--append-system-prompt", coordinator_role()]
+    if session:
+        cmd += ["--resume", session]
+    cmd += ["--add-dir", *sorted(dirs)]
+    try:
+        res = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=PLAN["cwd"], timeout=900)
+    except FileNotFoundError:
+        sys.exit(f"{CLAUDE} (Claude Code) isn't installed, or not on PATH.")
+    except subprocess.TimeoutExpired:
+        sys.exit("The Coordinator took longer than 15 minutes; try again.")
+    try:
+        data = json.loads(res.stdout)
+    except ValueError:
+        err = [ln for ln in res.stderr.splitlines() if ln.strip()]
+        sys.exit("The Coordinator failed: " + (" ".join(err[-3:]) or f"exit {res.returncode}"))
+    if data.get("is_error") or not data.get("result"):
+        if session and "session" in str(data.get("result", "")).lower():
+            return run_coordinator(prompt, None)  # the old session is gone: start a new one
+        sys.exit("The Coordinator failed: " + str(data.get("result") or data.get("subtype") or "no reply"))
+    return data["result"].strip(), data.get("session_id") or session
+
+
+class coordinator_lock:
+    """Serialise Coordinator turns: two resumes of one session at once would fork it."""
+    def __enter__(self):
+        import fcntl
+        self.f = open(store_path(COORD) + ".lock", "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+
+    def __exit__(self, *exc):
+        self.f.close()
+
+
+def coordinator_turn(tickets, message, who, shown):
+    """Run one Coordinator turn and record it in its chat. Returns the reply."""
+    with coordinator_lock():
+        st = load_store(COORD)
+        role = hashlib.sha1(coordinator_role().encode()).hexdigest()[:12]
+        note = ""
+        if st.get("session") and st.get("role") != role:
+            note = ("[From the board: your instructions and permissions have been updated since earlier in this "
+                    "conversation. Go by your current instructions: anything you said you couldn't do before may "
+                    "now be possible, so try it rather than assuming.]\n\n")
+        reply, sid = run_coordinator(note + board_state(tickets) + "\n\n" + message, st.get("session"))
+        st = load_store(COORD)
+        st["session"], st["role"] = sid, role
+        chat = st.setdefault("chat", [])
+        chat.append({"who": who, "text": shown, "ts": time.time()})
+        chat.append({"who": "coordinator", "text": reply, "ts": time.time()})
+        save_store(COORD, st)
+    return reply
+
+
+def cmd_coord(tickets, text, origin=None, brief=None):
+    """One Coordinator turn. origin: the ticket whose task agent sent it. brief: write that ticket's briefing."""
+    find_task_agents(tickets)
+    if brief:
+        t = T.find(tickets, brief)
+        brief = t["id"]
+        a = (load_store(t["id"]).get("analysis") or {})
+        notes = ""
+        if a:
+            qs = "\n".join(f"- ({q['importance']}) {q['question']}" for q in a.get("questions", []) if isinstance(q, dict))
+            notes = (f"\n\nThe ticket's analysis: {a.get('summary', '')} Complexity {a.get('complexity', '?')}."
+                     f"\nWork: " + "; ".join(a.get("work", [])) + (f"\nRefinement questions:\n{qs}" if qs else ""))
+        message = f"Brief the task agent for {t['id']}.{(' ' + text) if text else ''}\n\n{ticket_block(t)}{notes}"
+        shown = f"Brief {t['id']}'s task agent." + (f" {text}" if text else "")
+    elif origin:
+        message, shown = f"[From the {origin} task agent]\n{text}", text
+    else:
+        message = shown = text
+    reply = coordinator_turn(tickets, message, origin or "you", shown)
+    out = {"reply": reply, "forwards": [{"ticket": i, "text": m} for i, m in FORWARD_RE.findall(reply)],
+           "brief": None, "decisions": [{"ticket": i, "decision": d, "text": m} for d, i, m in DECISION_RE.findall(reply)]}
+    m = BRIEF_RE.search(reply)
+    if brief and m:
+        bt = T.find(tickets, brief)
+        path = save_brief(bt, m.group(1))
+        tst = load_store(brief)
+        tst.pop("brief", None)
+        tst.update(brief_path=path, brief_ts=time.time())
+        save_store(brief, tst)
+        out["brief"] = brief
+        out["brief_text"], out["brief_path"] = read_brief(bt, tst)
+    print(json.dumps(out))
+
+
+def git_in(repo, *args):
+    res = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    return res.returncode, (res.stdout + res.stderr).rstrip()  # keep porcelain's leading spaces
+
+
+def merge_facts(t):
+    """What decides whether the ticket's branch can be fast-forwarded into main."""
+    repo, branch = PLAN["repo"], t.get("branch")
+    facts = {"ticket": t["id"], "branch": branch, "worktree": t.get("worktree"), "problems": []}
+    if not is_git(repo):
+        facts["problems"].append("the plan isn't tied to a git repository")
+        return facts
+    if not branch:
+        facts["problems"].append(f"{t['id']} has no branch")
+        return facts
+    base = "main" if git_in(repo, "rev-parse", "--verify", "-q", "main")[0] == 0 else "master"
+    facts["main"] = base
+    facts["ahead"] = int(git_in(repo, "rev-list", "--count", f"{base}..{branch}")[1] or 0)
+    facts["behind"] = int(git_in(repo, "rev-list", "--count", f"{branch}..{base}")[1] or 0)
+    facts["commits"] = git_in(repo, "log", "--format=%h %s", f"{base}..{branch}")[1].splitlines()
+    facts["diffstat"] = git_in(repo, "diff", "--stat", f"{base}...{branch}")[1].splitlines()[-1:] or []
+    facts["fast_forward"] = git_in(repo, "merge-base", "--is-ancestor", base, branch)[0] == 0
+    if facts["ahead"] == 0:
+        facts["problems"].append(f"{branch} has no commits that aren't in {base}")
+    if not facts["fast_forward"]:
+        code, out = git_in(repo, "merge-tree", "--write-tree", "--name-only", base, branch)
+        conflicts = [ln for ln in out.splitlines()[1:] if ln.strip() and not ln.startswith("Auto-merging")
+                     and "CONFLICT" not in ln][:20] if code == 1 else []
+        facts["rebase_conflicts"] = conflicts
+        facts["problems"].append(f"{base} moved on ({facts['behind']} new commits): not a fast-forward; the branch "
+                                 "needs rebasing onto it" + (f", with conflicts in {', '.join(conflicts)}" if conflicts else
+                                                             " (no conflicts expected)"))
+    head = git_in(repo, "rev-parse", "--abbrev-ref", "HEAD")[1]
+    if head != base:
+        facts["problems"].append(f"the main checkout ({repo}) is on {head}, not {base}")
+    dirty = [ln for ln in git_in(repo, "status", "--porcelain", "--untracked-files=no")[1].splitlines() if ln.strip()]
+    if dirty:
+        facts["problems"].append(f"the main checkout has uncommitted changes: {', '.join(ln[3:] for ln in dirty[:5])}")
+    if t.get("worktree"):
+        wdirty = [ln for ln in git_in(t["worktree"], "status", "--porcelain", "--untracked-files=no")[1].splitlines() if ln.strip()]
+        if wdirty:
+            facts["problems"].append(f"the worktree has uncommitted changes: {', '.join(ln[3:] for ln in wdirty[:5])}")
+        facts["review_comments"] = T.review_count(t["worktree"])
+        if facts["review_comments"]:
+            facts["problems"].append(f"{facts['review_comments']} open REVIEW: comment(s) in the worktree")
+    return facts
+
+
+def set_status(tid, status):
+    """Set a ticket's Status line in the plan."""
+    path = os.path.realpath(PLAN["path"])
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().split("\n")
+    inside = False
+    for i, line in enumerate(lines):
+        m = T.HEAD_RE.match(line)
+        if m:
+            inside = m.group(1) == tid
+        elif inside and re.match(r"^- \*\*Status\*\*:", line):
+            lines[i] = re.sub(r"(\*\*Status\*\*:\s*)[^·]*?(\s*(?:·|$))", rf"\g<1>{status}\2", line, count=1)
+            break
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+
+def cmd_mergecheck(tickets, tid):
+    facts = merge_facts(T.find(tickets, tid))
+    print(json.dumps(facts, indent=1))
+
+
+def cmd_merge(tickets, tid):
+    """Fast-forward main to the ticket's branch, then mark the ticket done in the plan."""
+    t = T.find(tickets, tid)
+    facts = merge_facts(t)
+    if facts["problems"]:
+        sys.exit("Not merged:\n- " + "\n- ".join(facts["problems"]))
+    code, out = git_in(PLAN["repo"], "merge", "--ff-only", t["branch"])
+    if code:
+        sys.exit(f"Not merged: git merge --ff-only failed: {out}")
+    set_status(t["id"], "done")
+    head = git_in(PLAN["repo"], "log", "-1", "--format=%h %s")[1]
+    print(f"Merged {t['branch']} into {facts['main']} (fast-forward, {facts['ahead']} commit(s)); {facts['main']} is now "
+          f"at {head}. {t['id']} is marked done in the plan. The worktree {t.get('worktree')} and its task agent are "
+          "still there.")
+
+
+def cmd_task_start(tickets, tid):
+    """Make sure the ticket has a worktree and a task agent in its own herdr tab."""
+    t = T.find(tickets, tid)
+    repo = PLAN["repo"]
+    if not is_git(repo):
+        sys.exit("This plan isn't tied to a git repository: add `repo: <path>` to its front matter.")
+    if os.environ.get("HERDR_ENV") != "1":
+        sys.exit("Task agents run in herdr tabs: open Neovim inside herdr.")
+    if not read_brief(t, load_store(t["id"]))[1]:
+        sys.exit(f"{t['id']} has no briefing yet; the Coordinator writes it first.")
+    find_task_agents(tickets)
+    if t["task_agent"]:
+        print(json.dumps({"pane": t["task_agent"]["pane"], "worktree": t["worktree"], "branch": t["branch"],
+                          "existing": True}))
+        return
+    branch, worktree = t.get("branch"), t.get("worktree")
+    if not worktree:
+        slug = re.sub(r"[^a-z0-9]+", "-", t["title"].lower().replace("`", "")).strip("-")[:40].rstrip("-")
+        branch = branch or f"{t['id'].lower()}/{slug}"
+        worktree = os.path.join(repo.rstrip("/") + "-worktrees", f"{t['id'].lower()}-{slug}")
+        base = "main" if git_in(repo, "rev-parse", "--verify", "-q", "main")[0] == 0 else "HEAD"
+        if t.get("branch"):
+            code, out = git_in(repo, "worktree", "add", worktree, branch)
+        else:
+            code, out = git_in(repo, "worktree", "add", "-b", branch, worktree, base)
+        if code:
+            sys.exit(f"Couldn't create the worktree: {out}")
+    workspace = (os.environ.get("HERDR_PANE_ID") or "w1:").split(":")[0]
+    tab, err = herdr_json("tab", "create", "--workspace", workspace, "--cwd", worktree,
+                          "--label", f"{t['id']} task", "--no-focus")
+    if not tab:
+        sys.exit(f"Couldn't open a herdr tab: {err}")
+    pane = tab["root_pane"]["pane_id"]
+    # The role goes in a Codex profile: herdr types the start command into a shell, which caps a line
+    # at 1024 bytes, too short for the role itself.
+    profile = "board-" + re.sub(r"[^a-z0-9]+", "-", f"{PLAN['name']}-{t['id']}".lower()).strip("-")
+    codex_home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+    with open(os.path.join(codex_home, f"{profile}.config.toml"), "w", encoding="utf-8") as f:
+        f.write("# Written by the ticket board (board.py): the task agent's role for this ticket.\n")
+        f.write("developer_instructions = " + json.dumps(task_role(t, worktree, branch), ensure_ascii=False) + "\n")
+    _, err = herdr_json("agent", "start", f"codex-{t['id'].lower()}", "--kind", "codex", "--pane", pane,
+                        "--timeout", "120000", "--", "-p", profile, "-s", "workspace-write", "-C", worktree)
+    waiting = False
+    if err:
+        agent, _ = herdr_json("agent", "get", pane)
+        if (agent or {}).get("agent", {}).get("agent_status") != "blocked":
+            sys.exit(f"Codex didn't start in its tab: {err}")
+        waiting = True  # a startup prompt (trusting the folder, an update): the user answers it in the tab
+    print(json.dumps({"pane": pane, "worktree": worktree, "branch": branch, "existing": False,
+                      "waiting": waiting}))
+
+
+def agent_info(pane):
+    result, _ = herdr_json("agent", "get", pane)
+    return (result or {}).get("agent") or {}
+
+
+def agent_screen(pane, lines=60):
+    res = subprocess.run(["herdr", "agent", "read", pane, "--source", "recent-unwrapped", "--lines", str(lines)],
+                         capture_output=True, text=True)
+    return res.stdout if res.returncode == 0 else ""
+
+
+def settle(pane):
+    """Wait until the agent stops working (idle, done or blocked). Returns the status."""
+    for _ in range(40):  # a status change can lag the key press that caused it
+        if agent_info(pane).get("agent_status") != "working":
+            break
+        subprocess.run(["herdr", "agent", "wait", pane, "--timeout", str(TASK_WAIT_MS)], capture_output=True)
+    return agent_info(pane).get("agent_status")
+
+
+def task_note(tid, who, text):
+    st = load_store(tid)
+    st.setdefault("task", []).append({"who": who, "text": text, "ts": time.time()})
+    save_store(tid, st)
+
+
+def act(pane, decision, text):
+    """Answer the approval prompt on the agent's screen."""
+    if decision == "APPROVE":
+        subprocess.run(["herdr", "agent", "send-keys", pane, "enter"], capture_output=True)
+    else:  # DENY: refuse, then tell it what to do instead
+        subprocess.run(["herdr", "agent", "send-keys", pane, "esc"], capture_output=True)
+        for _ in range(20):
+            if agent_info(pane).get("agent_status") != "blocked":
+                break
+            time.sleep(0.25)
+        if text:
+            subprocess.run(["herdr", "agent", "prompt", pane, f"[From the Coordinator] {text}"], capture_output=True)
+    time.sleep(1)  # let it leave the prompt before we wait on it
+
+
+def resolve_approvals(tickets, t, pane, decided=None):
+    """While the agent waits on an approval prompt, have the Coordinator decide and press the keys.
+    Returns None when the agent got going again, or the question for the user."""
+    for _ in range(10):
+        if settle(pane) != "blocked":
+            return None
+        if decided:
+            decision, text = decided
+            decided = None
+        else:
+            screen = "\n".join(ln.rstrip() for ln in agent_screen(pane).splitlines() if ln.strip())[-4000:]
+            ask = (f"[Approval request from the {t['id']} task agent]\nIt's in worktree {t.get('worktree')} on branch "
+                   f"{t.get('branch')}. Its screen:\n```\n{screen}\n```\nCheck what it asks, then end with one line: "
+                   f"APPROVE {t['id']}, DENY {t['id']}: <what to do instead>, or ASK USER {t['id']}: <question>.")
+            reply = coordinator_turn(tickets, ask, t["id"], "⏸ waiting for approval (screen sent to the Coordinator)")
+            found = [(d, m) for d, i, m in DECISION_RE.findall(reply) if i == t["id"]]
+            if not found or found[-1][0] == "ASK USER":
+                question = found[-1][1] if found else reply.strip().splitlines()[-1]
+                task_note(t["id"], "coordinator", f"⏸ Needs you: {question}")
+                return question
+            decision, text = found[-1]
+        task_note(t["id"], "coordinator", "✓ approved" if decision == "APPROVE" else f"✗ denied: {text}")
+        act(pane, decision, text)
+    return "It keeps stopping for approvals; have a look in its tab."
+
+
+def finish_turn(tickets, t, pane, tpath, offset, nonce=None):
+    """Drive the agent to the end of its turn and return its reply (or why there isn't one)."""
+    R = review_py()
+    question = resolve_approvals(tickets, t, pane)
+    if question:
+        return None, question
+    settle(pane)
+    if tpath:
+        for _ in range(20):  # transcripts can land a moment after the agent goes idle
+            text = R.reply_from_transcript(agent_info(pane).get("agent") or "codex", tpath, offset)
+            if text:
+                return ((R.between_markers(text, nonce) if nonce else None) or text), None
+            time.sleep(0.25)
+    text = R.between_markers(R.read_screen(pane), nonce) if nonce else None
+    return text or "(It finished, but its reply couldn't be picked out; see its tab.)", None
+
+
+def cmd_task_send(tickets, tid, text, sender):
+    """Send a message to the ticket's task agent and see its turn through, approvals included.
+    sender: you, coordinator or briefing."""
+    t = T.find(tickets, tid)
+    find_task_agents(tickets)
+    if not t["task_agent"]:
+        sys.exit(f"{t['id']} has no task agent running. Press s to start one.")
+    pane = t["task_agent"]["pane"]
+    if sender == "briefing":
+        st = load_store(t["id"])
+        _, path = read_brief(t, st)
+        if not path:
+            sys.exit(f"{t['id']} has no briefing yet.")
+        again = any(e.get("who") == "briefing" for e in st.get("task", []))
+        message = (f"Your briefing for {t['id']} was updated: {path}. Re-read it and adjust your work." if again else
+                   f"Your briefing for {t['id']}, from the Coordinator, is in {path}. Read it, then start.")
+        text = path
+    elif sender == "coordinator":
+        message = f"[From the Coordinator]\n{text}"
+    else:
+        message = text
+    task_note(t["id"], sender, text)
+    question = resolve_approvals(tickets, t, pane)  # a prompt left over from before
+    if question:
+        print(json.dumps({"reply": None, "needs_user": question, "escalations": []}))
+        return
+    R = review_py()
+    agent = agent_info(pane)
+    tpath = R.transcript_path(agent)
+    offset = os.path.getsize(tpath) if tpath else 0
+    nonce = os.urandom(3).hex()
+    begin, end = R.marker_pair(nonce)
+    message += (f"\n\nFormat: start your answer with {begin} on its own line and finish it with "
+                f"{end} on its own line; only the text between them is shown to the user.")
+    _, err = herdr_json("agent", "prompt", pane, message)
+    if err:
+        task_note(t["id"], "error", err)
+        sys.exit(err)
+    time.sleep(1)
+    reply, question = finish_turn(tickets, t, pane, tpath, offset, nonce)
+    if reply:
+        task_note(t["id"], "agent", reply)
+    print(json.dumps({"reply": reply, "needs_user": question,
+                      "escalations": ESCALATE_RE.findall(reply or "")}))
+
+
+def cmd_approve(tickets, tid, decision=None, text=""):
+    """The agent is waiting on an approval prompt: the Coordinator decides (or apply its earlier decision),
+    then see the turn through."""
+    t = T.find(tickets, tid)
+    find_task_agents(tickets)
+    if not t["task_agent"]:
+        sys.exit(f"{t['id']} has no task agent running.")
+    pane = t["task_agent"]["pane"]
+    R = review_py()
+    tpath = R.transcript_path(agent_info(pane))
+    offset = os.path.getsize(tpath) if tpath else 0
+    if decision:
+        question = resolve_approvals(tickets, t, pane, (decision, text))
+        reply, more = (None, question) if question else finish_turn(tickets, t, pane, tpath, offset)
+    else:
+        reply, more = finish_turn(tickets, t, pane, tpath, offset)
+    if reply:
+        task_note(t["id"], "agent", reply)
+    print(json.dumps({"reply": reply, "needs_user": more, "escalations": ESCALATE_RE.findall(reply or "")}))
 
 # ---------------------------------------------------------------------------
 
@@ -577,16 +1156,46 @@ def main(argv):
         sys.exit(1 if problems else 0)
     if not plan:
         sys.exit(__doc__)
+    if cmd == "agents":
+        tickets = light_plan(plan)
+        find_task_agents(tickets)
+        print(json.dumps({"agents": {t["id"]: t["task_agent"] for t in tickets},
+                          "coordinator": load_store(COORD).get("chat", [])}))
+        return
+    if cmd == "notes" and len(argv) > 1:
+        t = T.find(light_plan(plan), argv[1])
+        print(json.dumps({"notes": public(t, load_store(t["id"])), "coordinator": load_store(COORD).get("chat", [])}))
+        return
     tickets = load_plan(plan)
     if cmd == "data":
         ids = {t["id"]: t for t in tickets}
+        find_task_agents(tickets)
         for t in tickets:
             t["icon"] = T.ICON[t["state"]]
             t["dag"] = draw(tickets, ids, t["id"], width, up, down)
             t["notes"] = public(t, load_store(t["id"]))
+        coord = load_store(COORD)
         print(json.dumps({"plan": {k: PLAN[k] for k in ("path", "name", "title", "repo")},
                           "tickets": tickets, "chain": T.longest_open_chain(tickets),
-                          "all": draw(tickets, ids, "all", width, 0, 0)}))
+                          "all": draw(tickets, ids, "all", width, 0, 0),
+                          "coordinator": coord.get("chat", []),
+                          "herdr": os.environ.get("HERDR_ENV") == "1"}))
+    elif cmd == "coord":
+        origin = opt(argv, "--from", None, str)
+        brief = opt(argv, "--brief", None, str)
+        cmd_coord(tickets, sys.stdin.read().strip(), origin, brief)
+    elif cmd == "task-start" and len(argv) > 1:
+        cmd_task_start(tickets, argv[1].upper())
+    elif cmd == "mergecheck" and len(argv) > 1:
+        cmd_mergecheck(tickets, argv[1].upper())
+    elif cmd == "merge" and len(argv) > 1:
+        cmd_merge(tickets, argv[1].upper())
+    elif cmd == "approve" and len(argv) > 1:
+        decision = opt(argv, "--decision", None, str)
+        cmd_approve(tickets, argv[1].upper(), decision.upper() if decision else None, sys.stdin.read().strip() if decision else "")
+    elif cmd == "task-send" and len(argv) > 1:
+        sender = opt(argv, "--as", "you", str)
+        cmd_task_send(tickets, argv[1].upper(), sys.stdin.read().strip(), sender)
     elif cmd == "dag" and len(argv) > 1:
         ids = {t["id"]: t for t in tickets}
         focus = "all" if argv[1] == "all" else T.find(tickets, argv[1])["id"]

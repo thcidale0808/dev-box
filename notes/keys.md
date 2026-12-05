@@ -20,18 +20,31 @@ In Neovim, `Space` is the leader key.
 
 First pick a plan: the Markdown plans in `~/notes/plans/`, written by the `ticket-plan` skill (ask Claude Code or Codex to plan the work). A plan with `repo:` at the top is tied to that code: the analysis reads it and git branches show what's in progress. Without it, states come from each ticket's `Status`. No plans means no board.
 
-Left: every ticket, with its state and the analysed complexity (`S` `M` `L` `XL`). Moving the cursor shows that ticket on the right: its text, codex's analysis (summary, work, complexity, risks, and refinement questions scored 5 = blocks the work … 1 = nice to know), its dependency graph (what it needs ← ticket → what it unblocks) and a chat with codex about it. The analysis starts by itself when you stay on an open ticket without one; codex only reads the code, it never changes files. The chat continues the analysis session, and `a` re-runs the analysis taking the chat's decisions into account. Kept in `~/notes/tickets/<plan>/`.
+Left: every ticket, with its state, `⚙` if it has a task agent (`!` when that agent needs you) and the analysed complexity (`S` `M` `L` `XL`). Moving the cursor shows that ticket: its text, codex's analysis (summary, work, complexity, risks, refinement questions scored 5 = blocks the work … 1 = nice to know) and its dependency graph (what it needs ← ticket → what it unblocks). The analysis starts by itself when you stay on an open ticket without one; it only reads code.
+
+Two kinds of agents:
+
+- **Coordinator** (right column, always visible): Claude Code, one per plan, and the technical lead. It knows the plan, records your decisions in it, briefs task agents and unblocks them. It never implements: it can read code, run the project's checks and edit the plan. Answer the analysis's refinement questions here.
+- **Merging:** tell the Coordinator to merge a ticket. It checks first: fast-forward, a clean worktree, no open `REVIEW:` comments, Accept covered by tests, checks passing, scope. Then it fast-forwards `main` and marks the ticket done, or tells you exactly what blocks the merge and gets the task agent to fix it. It never merges without your go-ahead, and never pushes.
+- **Task agent** (bottom, only for a ticket that has one): Codex in the ticket's worktree, in its own herdr tab, responsible for implementing it. `s` starts it: the Coordinator writes the briefing (or asks you first if a high-importance question is open), then the board creates the worktree and branch, starts Codex and sends it the briefing.
+- **Approvals:** when a task agent stops at a prompt (a commit, a command outside its sandbox), the Coordinator handles it. It re-reads the repo's rules, checks the diff against the ticket's Accept list, runs the tests, then approves or denies with a correction. It never approves anything touching main, pushes or merges: those come to you, and the list shows `!`. Answer it in its chat, and it approves or denies from there.
+- They talk through the board. A task agent's `@coordinator: …` line goes to the Coordinator, and the Coordinator's `→ T8: …` lines go to that task agent. After two hops it's over to you, so they can't loop.
+
+Chats and analyses are kept in `~/notes/tickets/<plan>/`, and each briefing in `<ID>.brief.md` there. The task agent is given only that path, and is told to re-read it when `b` updates it. Task agents need Neovim running inside herdr, and a plan with `repo:`.
 
 | Keys | Action |
 |---|---|
 | `Tab` / `Shift-Tab` | Next / previous pane |
-| `i` | Ask codex about the ticket (`Enter` sends, `Esc` back to the list) |
+| `c` | Message the Coordinator (`Enter` sends, `Esc` back to the list) |
+| `s` | Start the ticket's task agent, or show its herdr tab if it has one |
+| `i` | Message the ticket's task agent |
+| `b` | Ask the Coordinator for a new briefing (sent to the running agent as an update) |
 | `a` | Analyse the ticket (again) |
 | `+` / `-` | More / fewer upstream levels in the graph |
 | `w` | Whole plan graph / back to this ticket |
-| `Enter` | In the list: open in `PLAN.md` · in the graph: select the ticket under the cursor |
-| `o` / `D` / `L` | Open in `PLAN.md` / diff its branch vs main / lazygit in its worktree |
-| `r` | Reload tickets |
+| `Enter` | In the list: open in the plan · in the graph: select the ticket under the cursor |
+| `o` / `D` / `L` | Open in the plan / diff its branch vs main / lazygit in its worktree |
+| `r` | Reload |
 | `p` | Switch to another plan |
 | `q` | Close |
 

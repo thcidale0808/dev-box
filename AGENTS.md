@@ -52,7 +52,7 @@ Run all of these. Each line says what to expect.
 
 ```bash
 # The tools are on PATH
-for t in nvim lazygit delta bat herdr python3 rg tree-sitter pyright ruff codex gh; do
+for t in nvim lazygit delta bat herdr python3 rg tree-sitter pyright ruff codex claude gh; do
   command -v $t >/dev/null || echo "MISSING: $t"; done        # expect no output
 
 # Configs are linked to this repo
@@ -96,6 +96,7 @@ python3 ~/.config/tickets/board.py check --plan docs/PLAN.md   # plan format che
 
 Don't do these. List them for the human:
 
+1. **Claude Code:** install it if `claude` is missing, and log in. It runs the ticket board's Coordinator.
 1. **Codex login:** run `codex` once in a terminal and sign in. The review chat (`X` → `T` in lazygit) and `X` → `t` talk to the Codex agent in each worktree.
 2. **GitHub CLI login:** `gh auth login`, if they'll use it.
 3. **Ghostty:** open it once and allow it in the macOS security prompt. It includes a font with the icons Neovim and lazygit use.
