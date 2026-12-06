@@ -13,7 +13,8 @@ GitLab merge request), merged with `prmerge`; `merge_method:` merge (default), s
   board.py dag <ID> --plan P --width N [--up K]   one ticket's graph (JSON); ID "all" = whole plan
   board.py analyze <ID> --plan P                  ask Codex for a short analysis (JSON)
   board.py ask <ID> --plan P                      ask Codex about the ticket; the question on stdin
-  board.py coord --plan P [--from ID | --brief ID]   a Coordinator turn (Claude Code); message on stdin
+  board.py coord --plan P [--from ID | --brief ID | --refine ID]   a Coordinator turn (Claude Code); message on stdin
+  board.py copy                                   copy stdin to the clipboard
   board.py task-start <ID> --plan P               worktree + task agent (Codex) in a herdr tab
   board.py task-send <ID> --plan P [--as who]     message the task agent and wait (who: you, coordinator, briefing)
   board.py learnings <ID> --plan P                the Coordinator writes the ticket's key learnings (<ID>.learnings.md)
@@ -809,7 +810,11 @@ Starting task agents: when the user asks you to hand a ticket over, or agrees to
 ## Constraints (stay in your worktree; the project's test, lint and format commands from its CLAUDE.md or AGENTS.md; commit rules; never edit the plan)
 ## Out of scope
 
-Be concise: a few short lines, unless the user asks for more."""
+How you write: be very concise. At most 3 short lines (or a short list) unless the user asks for more or you're writing a briefing. Lead with the answer or the decision; no preamble, no restating the question or the board's state, no recap of what you did unless it matters, no closing offers ("let me know…"). One question at a time, with your recommendation.
+
+Refining a ticket: when asked to refine one, take its refinement questions (most important first) and ask them one at a time, each in at most 3 lines: the question, then `➡️ <your recommendation>`, worded so that "yes" accepts it. Skip any that the plan or our conversation already answers, and add any the analysis missed that would change the work. After each answer, record it in that ticket in the plan right away: a `- **Notes**:` line (append `; ` and the decision to an existing one), or update Do or Accept when the answer changes them. Then ask the next. When none are left, say "Refinement done" with a one-line summary of what changed in the ticket.
+
+Clipboard and browser: to copy anything to the user's clipboard (when they ask), run `{merge_cmd('copy', '')}` with the text on stdin (`<<'EOF'` … `EOF`) and say "Copied". `pr` copies the PR's URL itself: after it, say the link is copied and ask whether to open it in the browser. If the user says yes, run `open <url>` (an https URL only)."""
 
 
 def task_role(t, worktree, branch):
@@ -860,6 +865,7 @@ def run_coordinator(prompt, session):
                f"Bash(python3 {os.path.realpath(__file__)} merge *)",
                f"Bash(python3 {os.path.realpath(__file__)} pr *)",
                f"Bash(python3 {os.path.realpath(__file__)} prcheck *)",
+               f"Bash(python3 {os.path.realpath(__file__)} copy*)", "Bash(open https://*)",
                f"Bash(python3 {os.path.realpath(__file__)} prmerge *)",
                f"Bash(python3 {os.path.realpath(__file__)} cleanup *)",
                "mcp__notes-search__search_learnings"]  # past learnings and retros, read-only
@@ -1061,10 +1067,21 @@ def cmd_retro(tickets):
     print(json.dumps({"reply": reply, "path": saved["retro"]}))
 
 
-def cmd_coord(tickets, text, origin=None, brief=None):
-    """One Coordinator turn. origin: the ticket whose task agent sent it. brief: write that ticket's briefing."""
+def cmd_coord(tickets, text, origin=None, brief=None, refine=None):
+    """One Coordinator turn. origin: the ticket whose task agent sent it. brief: write that ticket's briefing.
+    refine: start asking that ticket's refinement questions, one at a time."""
     find_task_agents(tickets)
-    if brief:
+    if refine:
+        t = T.find(tickets, refine)
+        a = (load_store(t["id"]).get("analysis") or {})
+        qs = "\n".join(f"- ({q['importance']}) {q['question']}" for q in a.get("questions", []) if isinstance(q, dict))
+        src = (f"Its refinement questions, from the analysis (importance 1-5):\n{qs}" if qs else
+               "It has no analysis yet: work out the questions that would change the work from the ticket, the plan "
+               "and the code.")
+        message = (f"Refine {t['id']}: ask me its open questions one at a time, as your role says, starting now with "
+                   f"the most important one.{(' ' + text) if text else ''}\n\n{ticket_block(t)}\n\n{src}")
+        shown = f"Refine {t['id']}." + (f" {text}" if text else "")
+    elif brief:
         t = T.find(tickets, brief)
         brief = t["id"]
         a = (load_store(t["id"]).get("analysis") or {})
@@ -1196,6 +1213,16 @@ def cmd_merge(tickets, tid):
           "still there; clean them up with `cleanup` once the user asks.")
 
 
+def copy_to_clipboard(text):
+    for tool in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
+        try:
+            if subprocess.run(tool, input=text, text=True, capture_output=True).returncode == 0:
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
 def forge(repo):
     """Where the repo's pull requests live: "github" or "gitlab", from the origin remote's host."""
     url = git_in(repo, "remote", "get-url", "origin")[1].lower()
@@ -1261,7 +1288,8 @@ def cmd_pr(tickets, tid, body):
         sys.exit(f"Push failed: {out}")
     info = pr_info(repo, branch)
     if info and info["state"] == "open":
-        print(f"Pushed {branch}. Its pull request is already open, now at the pushed commit: {info['url']}")
+        copied = " (link copied to the clipboard)" if copy_to_clipboard(info["url"]) else ""
+        print(f"Pushed {branch}. Its pull request is already open, now at the pushed commit: {info['url']}{copied}")
         return
     title = git_in(repo, "log", "--reverse", "--format=%s", f"main..{branch}")[1].splitlines()
     title = title[0] if title else f"{t['id']}: {t['title']}"
@@ -1275,7 +1303,8 @@ def cmd_pr(tickets, tid, body):
     if code:
         sys.exit(f"Pushed {branch}, but the pull request couldn't be opened: {out}")
     url = next((w for w in reversed(out.split()) if w.startswith("http")), out.splitlines()[-1] if out else "")
-    print(f"Pushed {branch} and opened {url}")
+    copied = " (link copied to the clipboard)" if url.startswith("http") and copy_to_clipboard(url) else ""
+    print(f"Pushed {branch} and opened {url}{copied}")
 
 
 def pr_facts(t):
@@ -1663,6 +1692,11 @@ def main(argv):
     if cmd == "plans":
         print(json.dumps({"dir": PLANS_DIR, "plans": find_plans()}))
         return
+    if cmd == "copy":
+        text = sys.stdin.read().strip("\n")
+        ok = copy_to_clipboard(text)
+        print(f"Copied {len(text)} characters to the clipboard." if ok else "No clipboard tool (pbcopy, wl-copy, xclip).")
+        sys.exit(0 if ok else 1)
     if cmd == "check" and plan:
         info, tickets, problems = check(plan)
         print(f"{info['title']}: {len(tickets)} tickets, code: {info['repo'] or 'none'}")
@@ -1699,7 +1733,8 @@ def main(argv):
     elif cmd == "coord":
         origin = opt(argv, "--from", None, str)
         brief = opt(argv, "--brief", None, str)
-        cmd_coord(tickets, sys.stdin.read().strip(), origin, brief)
+        refine = opt(argv, "--refine", None, str)
+        cmd_coord(tickets, sys.stdin.read().strip(), origin, brief, refine.upper() if refine else None)
     elif cmd == "task-start" and len(argv) > 1:
         cmd_task_start(tickets, argv[1].upper())
     elif cmd == "learnings" and len(argv) > 1:

@@ -22,6 +22,7 @@
 --   Tab / S-Tab   next / previous pane            c      message the Coordinator
 --   s             start the task agent (or show its herdr tab)          i  message the task agent
 --   b             ask the Coordinator for a (new) briefing              a  analyse the ticket (again)
+--   f             refine: the Coordinator asks the ticket's open questions one at a time and notes the answers
 --   + / -         more / fewer upstream levels    w      whole plan graph / this ticket
 --   Enter         list: open in the plan · graph: select the ticket under the cursor
 --   o             open in the plan                D / L  diff vs main / lazygit in its worktree
@@ -266,7 +267,7 @@ local function render_analysis(t)
   for row, group in pairs(hls) do if type(row) == "number" then line_hl(buf, row, group) end end
   for _, imp in ipairs(hls.imp or {}) do mark(buf, imp[1], 0, 3, "TBImp" .. imp[2], 250) end
   if hls.size and a then mark(buf, hls.size, 0, #a.complexity + 2, "TBSize" .. a.complexity, 250) end
-  local right = a and ("codex · " .. ago(notes.ts) .. " · a refresh") or "a analyse"
+  local right = a and ("codex · " .. ago(notes.ts) .. " · a refresh · f refine") or "a analyse"
   vim.wo[B.wins.analysis].winbar = " %#TBAgent#✦ Analysis%*%=%#TBDim#" .. esc(right) .. " "
 end
 
@@ -598,12 +599,14 @@ coord_send = function(msg)
     render_coord()
     return
   end
-  local shown = msg.brief and ("Brief " .. msg.brief .. "'s task agent." .. (msg.text ~= "" and (" " .. msg.text) or "")) or msg.text
+  local shown = msg.brief and ("Brief " .. msg.brief .. "'s task agent." .. (msg.text ~= "" and (" " .. msg.text) or ""))
+    or msg.refine and ("Refine " .. msg.refine .. ".") or msg.text
   b.jobs.c = { started = os.time(), from = msg.from, shown = shown }
   render_coord()
   local args = { "coord" }
   if msg.from then vim.list_extend(args, { "--from", msg.from }) end
   if msg.brief then vim.list_extend(args, { "--brief", msg.brief }) end
+  if msg.refine then vim.list_extend(args, { "--refine", msg.refine }) end
   backend(args, { stdin = msg.text or "" }, function(res)
     if not alive(b) then return end
     local out
@@ -857,6 +860,16 @@ local function retro()
   end)
 end
 
+-- The Coordinator asks the ticket's refinement questions one at a time; answer in its chat.
+local function refine(id)
+  if not id then return end
+  coord_send({ refine = id, text = "", hop = 0 })
+  if valid(B.wins.cinput) then
+    vim.api.nvim_set_current_win(B.wins.cinput)
+    vim.cmd("startinsert!")
+  end
+end
+
 local function rebrief(id)
   local t = B.by_id[id]
   coord_send({ brief = id, text = t.task_agent and "Its task agent is already running: write an updated briefing." or "", hop = 0,
@@ -1076,6 +1089,7 @@ local function keys()
   map(panes, "c", function() focus_input("cinput") end)
   map(panes, "s", function() start_task(B.cur) end)
   map(panes, "b", function() rebrief(B.cur) end)
+  map(panes, "f", function() refine(B.cur) end)
   map(panes, "C", handoff)
   map(panes, "K", function() learnings(B.cur) end)
   map(panes, "R", retro)

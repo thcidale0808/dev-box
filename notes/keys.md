@@ -45,6 +45,7 @@ Chats and analyses are kept in `~/notes/tickets/<plan>/`, and each briefing in `
 | `s` | Start the ticket's task agent, or show its herdr tab if it has one |
 | `i` | Message the ticket's task agent |
 | `b` | Ask the Coordinator for a new briefing (sent to the running agent as an update) |
+| `f` | Refine the ticket: the Coordinator asks its open questions one at a time (with a recommendation; answer `yes` or your own), and records each answer in the ticket's Notes |
 | `a` | Analyse the ticket (again) |
 | `+` / `-` | More / fewer upstream levels in the graph |
 | `w` | Whole plan graph / back to this ticket |
