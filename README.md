@@ -77,7 +77,7 @@ Everything stays in `~/notes/research/<slug>/`: `research.md`, `chat.md` and the
 1. Give Claude Code or Codex a PR or MR URL: "review https://github.com/acme/api/pull/482". The `pr-review` skill reads the PR with `gh` or `glab`: description, diff, commits, discussion, checks, linked issues and the earlier changes to the same code. It writes a concise analysis to `~/notes/pr-reviews/<owner>-<repo>-<n>/review.md` and checks the format.
 2. In Neovim, `Space fp` lists the reviews; pick one. With none it says so and stops.
 3. The board shows:
-   - the changed files in reading order, each with a note;
+   - the changed files in reading order, each with a note, and the expert's inline comments (bug, risk, question, nit, good), which also show under their lines in the diff (`D`) and in opened files (`Enter`); ask the expert to add more ("comment on X");
    - the analysis: summary, goal, what changed, history, risks, questions for the author;
    - the verdict;
    - a chat with an expert (Claude Code) that has read the analysis and can read the PR and the code.

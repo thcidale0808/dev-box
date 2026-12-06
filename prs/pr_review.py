@@ -28,6 +28,9 @@ REVIEWS_DIR = os.path.expanduser(os.environ.get("PR_REVIEWS_DIR") or "~/notes/pr
 CODE_DIRS = [os.path.expanduser(p) for p in (os.environ.get("PR_CODE_DIRS") or "~/code").split(":") if p]
 CLAUDE = os.environ.get("PR_EXPERT_AGENT") or "claude"
 SECTIONS = ["Summary", "Goal", "What changed", "History", "Files", "Risks", "Questions", "Verdict"]
+ORDER = ["Summary", "Goal", "What changed", "History", "Files", "Comments", "Risks", "Questions", "Verdict"]  # Comments: optional
+COMMENT_RE = re.compile(r"^- `(?P<path>[^`]+?):(?P<line>\d+)(?:-(?P<end>\d+))?` · (?P<text>.+)$")
+KINDS = ("bug", "risk", "question", "nit", "good")
 REQUIRED_META = ["title", "url", "provider", "repo", "number", "base", "head", "head_sha"]
 VERDICTS = ["Approve", "Request changes", "Comment"]
 FILE_RE = re.compile(r"^- `(?P<path>[^`]+)` · \+(?P<add>\d+) [−-](?P<del>\d+)(?: · (?P<note>.*))?$")
@@ -118,6 +121,19 @@ def parse_review(path):
             files.append({"path": m["path"], "add": int(m["add"]), "del": int(m["del"]), "note": (m["note"] or "").strip()})
         elif line.startswith("- "):
             problems.append(f"Files: a line isn't \"- `path` · +A −D · note\": {line[:80]}")
+    comments = []
+    for line in (secs.get("Comments") or "").splitlines():
+        if not line.strip() or line.strip().lower() in ("none.", "none"):
+            continue
+        m = COMMENT_RE.match(line)
+        if m:
+            text = m["text"].strip()
+            k = re.match(r"^\*\*(\w+)\*\*:?\s*", text)
+            kind = k.group(1).lower() if k and k.group(1).lower() in KINDS else "note"
+            comments.append({"path": m["path"], "line": int(m["line"]), "end": int(m["end"] or m["line"]), "kind": kind,
+                             "text": text[k.end():] if k and kind != "note" else text})
+        elif line.startswith("- "):
+            problems.append(f"Comments: a line isn't \"- `path:line` · comment\": {line[:80]}")
     verdict = {"kind": None, "reason": "", "text": secs.get("Verdict", "")}
     for line in verdict["text"].splitlines():
         m = VERDICT_RE.match(line.strip())
@@ -126,7 +142,7 @@ def parse_review(path):
             break
     title = re.search(r"^# (.+)$", body, re.M)
     return {"meta": meta, "title": meta.get("title") or (title.group(1) if title else os.path.basename(os.path.dirname(path))),
-            "sections": secs, "files": files, "verdict": verdict, "problems": problems}
+            "sections": secs, "files": files, "comments": comments, "verdict": verdict, "problems": problems}
 
 
 def check(path):
@@ -142,9 +158,16 @@ def check(path):
     for s in SECTIONS:
         if s not in r["sections"]:
             problems.append(f"section `## {s}` is missing")
-    order = [s for s in r["sections"] if s in SECTIONS]
-    if order != [s for s in SECTIONS if s in order]:
-        problems.append("sections are out of order: " + ", ".join(SECTIONS))
+    extra = [s for s in r["sections"] if s not in ORDER]
+    if extra:
+        problems.append("unknown sections: " + ", ".join(f"`## {s}`" for s in extra))
+    order = [s for s in r["sections"] if s in ORDER]
+    if order != [s for s in ORDER if s in order]:
+        problems.append("sections are out of order: " + ", ".join(ORDER) + " (Comments is optional)")
+    paths = {f["path"] for f in r["files"]}
+    for c in r["comments"]:
+        if c["path"] not in paths:
+            problems.append(f"Comments: {c['path']} isn't one of the changed files in ## Files")
     if not r["files"]:
         problems.append("## Files lists no files")
     if not r["verdict"]["kind"]:
@@ -319,7 +342,7 @@ How to answer:
 - When asked about history, find the earlier commits and PRs that touched the same code and say why they matter.
 - You can't run the PR's code or tests (it may come from someone else's fork): reason from the code, and say what a test run would settle.
 
-The analysis file: when the user asks you to update the analysis or the verdict, or the PR has new commits, edit review.md with the Edit tool. Keep its format exactly (front matter; sections Summary, Goal, What changed, History, Files, Risks, Questions, Verdict; file lines "- `path` · +A −D · note"; the verdict's first line **Approve**, **Request changes** or **Comment** — reason). Update head_sha in the front matter when you analyse new commits. Say in one line what you changed.
+The analysis file: when the user asks you to update the analysis or the verdict, or the PR has new commits, edit review.md with the Edit tool. Keep its format exactly (front matter; sections Summary, Goal, What changed, History, Files, Comments (optional), Risks, Questions, Verdict; file lines "- `path` · +A −D · note"; inline comments "- `path:line` · **bug|risk|question|nit|good** text", at a line of the PR's version of the file: they show inline in the user's diff, so add one there when asked to comment on code; the verdict's first line **Approve**, **Request changes** or **Comment** — reason). Update head_sha in the front matter when you analyse new commits. Say in one line what you changed.
 
 Never post anything to GitHub or GitLab (no comments, reviews, approvals or merges), and never change the code: that's the human's call. You can only read, and edit review.md."""
 

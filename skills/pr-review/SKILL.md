@@ -95,6 +95,12 @@ One or two lines: the problem it solves and why now (from the description, the l
 - `tests/test_uploader.py` · +80 −0 · retry and give-up cases
 - `docs/config.md` · +6 −1 · documents the setting
 
+## Comments
+
+- `src/uploader.py:71` · **bug** retries every `OSError`, including `PermissionError`, which never succeeds on retry
+- `src/uploader.py:52-58` · **question** is the jitter meant to be unbounded when `UPLOAD_MAX_RETRIES` is large?
+- `tests/test_uploader.py:30` · **good** the give-up path asserts the original exception is re-raised
+
 ## Risks
 
 - `uploader.py:71` retries on every `OSError`, including permission errors, which won't succeed on retry.
@@ -119,7 +125,7 @@ One or two lines: the problem it solves and why now (from the description, the l
 - Add `local:` with the clone that `find-local` printed, if any.
 
 **Sections**
-- Exactly these `## ` sections, in this order: Summary, Goal, What changed, History, Files, Risks, Questions, Verdict.
+- Exactly these `## ` sections, in this order: Summary, Goal, What changed, History, Files, Comments (optional), Risks, Questions, Verdict.
 - If one has nothing to say, write one line saying so ("No earlier changes to this code." / "None.") rather than dropping it.
 - Don't use any other `## ` heading.
 
@@ -128,6 +134,13 @@ One or two lines: the problem it solves and why now (from the description, the l
 - Order them in the **order to read them**: the core change first, then what supports it, then tests, then docs, config and generated files.
 - The note says what changed in that file and why it matters, in a few words.
 - Mark notable files in the note: "new", "deleted", "renamed from `old/path`", "generated", "lockfile".
+
+**Comments** (inline review comments, shown under their line in the reader's diff)
+- Optional, between Files and Risks. One line each: ``- `path:line` · **kind** comment`` (or `path:start-end`).
+- `line` is a line number **in the PR's version of the file** (the head commit): count it in the file as the PR leaves it, not in the diff. Check it with `gh api 'repos/<owner>/<repo>/contents/<path>?ref=<head_sha>' --jq .content | base64 -d | sed -n '<line>p'`, or in the local clone with `git show <head_sha>:<path> | sed -n '<line>p'`.
+- `kind` is one of `bug`, `risk`, `question`, `nit`, `good`.
+- `path` must be one of the files in Files.
+- Comment where a reviewer would stop: bugs, risks, unclear choices, missing tests, and something done well. Usually 3 to 10 comments. One or two sentences each; the reasoning goes in Risks.
 
 **Verdict**
 - The first line is exactly `**Approve**`, `**Request changes**` or `**Comment**`, then ` — ` and the main reason in one sentence.

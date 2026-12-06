@@ -27,6 +27,9 @@ local ns = vim.api.nvim_create_namespace("pr_board")
 local SPIN = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
 local LIST_W = 46
 local P -- the open board
+local inline_ns = vim.api.nvim_create_namespace("pr_board_inline")
+local KIND = { bug = { "bug", "PRKBug" }, risk = { "risk", "PRKRisk" }, question = { "question", "PRKQuestion" },
+  nit = { "nit", "PRKNit" }, good = { "good", "PRKGood" }, note = { "note", "PRKNote" } }
 
 local VERDICT = {
   ["Approve"] = { "✓ Approve", "PRApprove" },
@@ -49,6 +52,14 @@ local function set_hl()
   hl(0, "PRApprove", { fg = "#1a1b26", bg = "#9ece6a", bold = true })
   hl(0, "PRChanges", { fg = "#1a1b26", bg = "#f7768e", bold = true })
   hl(0, "PRComment", { fg = "#1a1b26", bg = "#e0af68", bold = true })
+  hl(0, "PRKBug", { fg = "#f7768e", bold = true })
+  hl(0, "PRKRisk", { fg = "#ff9e64", bold = true })
+  hl(0, "PRKQuestion", { fg = "#e0af68", bold = true })
+  hl(0, "PRKNit", { fg = "#787c99", bold = true })
+  hl(0, "PRKGood", { fg = "#9ece6a", bold = true })
+  hl(0, "PRKNote", { fg = "#7aa2f7", bold = true })
+  hl(0, "PRInline", { fg = "#c0caf5", bg = "#1f2335", italic = true })
+  hl(0, "PRInlineBar", { fg = "#bb9af7", bg = "#1f2335" })
 end
 
 -- ---------------------------------------------------------------------------
@@ -129,6 +140,105 @@ local function wrap(text, width)
 end
 
 -- ---------------------------------------------------------------------------
+-- Inline comments: the expert's `## Comments`, under their lines in Diffview and in opened files
+-- ---------------------------------------------------------------------------
+
+local function comments_for(path)
+  local out = {}
+  for _, c in ipairs((P and P.data and P.data.comments) or {}) do
+    if c.path == path then table.insert(out, c) end
+  end
+  return out
+end
+
+-- The changed file a buffer shows on the PR's side: a file in the review worktree, or Diffview's copy at its HEAD.
+local function head_path(buf)
+  if not (P and alive(P)) then return nil end
+  local wt = nonil(P.data.worktree)
+  if not wt then return nil end
+  local name = vim.api.nvim_buf_get_name(buf)
+  local root = vim.fn.resolve(wt.path) .. "/"
+  local resolved = vim.fn.resolve(name)
+  if resolved:sub(1, #root) == root then return resolved:sub(#root + 1) end
+  if name:sub(1, #wt.path + 1) == wt.path .. "/" then return name:sub(#wt.path + 2) end
+  local sha = wt.sha:sub(1, 11)
+  return name:match("^diffview://.-/" .. sha .. "/(.+)$")
+end
+
+local function comment_lines(c, width)
+  local k = KIND[c.kind] or KIND.note
+  local where = c["end"] ~= c.line and string.format(" (lines %d-%d)", c.line, c["end"]) or ""
+  local body = wrap(c.text .. where, math.max(30, width - #k[1] - 8))
+  local out = {}
+  for i, l in ipairs(body) do
+    local label = i == 1 and (" " .. k[1] .. " ") or string.rep(" ", #k[1] + 2)
+    table.insert(out, { { "  ▎", "PRInlineBar" }, { label, k[2] }, { l .. " ", "PRInline" } })
+  end
+  return out
+end
+
+-- Map a line of the PR's side to the base side, through the diff of the two buffers.
+local function base_line(head_buf, base_buf, line)
+  local a = table.concat(vim.api.nvim_buf_get_lines(base_buf, 0, -1, false), "\n") .. "\n"
+  local b = table.concat(vim.api.nvim_buf_get_lines(head_buf, 0, -1, false), "\n") .. "\n"
+  local ok, hunks = pcall(vim.diff, a, b, { result_type = "indices" })
+  if not ok then return line end
+  local offset = 0
+  for _, h in ipairs(hunks) do
+    local sa, ca, sb, cb = h[1], h[2], h[3], h[4]
+    if line < sb then break end
+    if line < sb + cb then return ca == 0 and sa or (sa + math.min(line - sb, ca - 1)) end
+    offset = (sa + ca) - (sb + cb)
+  end
+  return line + offset
+end
+
+-- Draw the comments in every window of the current tab that shows a changed file on the PR's side; in a diff,
+-- pad the other side with as many blank lines so the two stay aligned.
+local function decorate_tab()
+  if not (P and alive(P)) or #(P.data.comments or {}) == 0 then return end
+  local wins = vim.api.nvim_tabpage_list_wins(0)
+  for _, w in ipairs(wins) do
+    local buf = vim.api.nvim_win_get_buf(w)
+    local path = head_path(buf)
+    local list = path and comments_for(path) or {}
+    if #list > 0 then
+      vim.api.nvim_buf_clear_namespace(buf, inline_ns, 0, -1)
+      local other
+      if vim.wo[w].diff then
+        for _, w2 in ipairs(wins) do
+          if w2 ~= w and vim.wo[w2].diff then other = vim.api.nvim_win_get_buf(w2) end
+        end
+        if other then vim.api.nvim_buf_clear_namespace(other, inline_ns, 0, -1) end
+      end
+      local n = vim.api.nvim_buf_line_count(buf)
+      for _, c in ipairs(list) do
+        local row = math.min(math.max(c["end"], 1), n) - 1
+        local lines = comment_lines(c, vim.api.nvim_win_get_width(w))
+        pcall(vim.api.nvim_buf_set_extmark, buf, inline_ns, row, 0, { virt_lines = lines })
+        pcall(vim.api.nvim_buf_set_extmark, buf, inline_ns, math.min(c.line, n) - 1, 0,
+          { sign_text = "◆", sign_hl_group = (KIND[c.kind] or KIND.note)[2] })
+        if other then
+          local fill = {}
+          for i = 1, #lines do fill[i] = { { "", "" } } end
+          local brow = math.min(base_line(buf, other, row + 1), vim.api.nvim_buf_line_count(other)) - 1
+          pcall(vim.api.nvim_buf_set_extmark, other, inline_ns, math.max(brow, 0), 0, { virt_lines = fill })
+        end
+      end
+    end
+  end
+end
+
+local function inline_autocmds()
+  local grp = vim.api.nvim_create_augroup("pr_board_inline", { clear = true })
+  vim.api.nvim_create_autocmd("User", { group = grp, pattern = { "DiffviewDiffBufWinEnter", "DiffviewDiffBufRead" },
+    callback = function() vim.schedule(decorate_tab) end })
+  vim.api.nvim_create_autocmd("BufWinEnter", { group = grp, callback = function(ev)
+    if head_path(ev.buf) then vim.schedule(decorate_tab) end
+  end })
+end
+
+-- ---------------------------------------------------------------------------
 -- Panes
 -- ---------------------------------------------------------------------------
 
@@ -153,7 +263,9 @@ local function render_files()
     local line = lines[i]
     local slash = line:match("^.*()/")
     if slash then mark(P.bufs.files, i - 1, 1, slash, "PRDir") end
+    local nc = #comments_for(f.path)
     pcall(vim.api.nvim_buf_set_extmark, P.bufs.files, ns, i - 1, 0, { virt_text_pos = "right_align", virt_text = {
+      { nc > 0 and ("◆" .. nc .. "  ") or "", "PRExpert" },
       { "+" .. f.add, "PRAdd" }, { " " }, { "−" .. f.del, "PRDel" }, { " " } } })
   end
   -- under the list: the note on the file under the cursor, then the keys
@@ -163,6 +275,15 @@ local function render_files()
     for _, l in ipairs(wrap(f.note, LIST_W - 3)) do table.insert(foot, { { " " .. l, "PRNote" } }) end
     table.insert(foot, { { "" } })
   end
+  for _, c in ipairs(f and comments_for(f.path) or {}) do
+    local k = KIND[c.kind] or KIND.note
+    local body = wrap(c.text, LIST_W - 4 - #k[1] - #tostring(c.line))
+    for j, l in ipairs(body) do
+      table.insert(foot, j == 1 and { { " " .. c.line .. " ", "PRDim" }, { k[1] .. " ", k[2] }, { l, "PRNote" } }
+        or { { string.rep(" ", #tostring(c.line) + #k[1] + 3) .. l, "PRNote" } })
+    end
+  end
+  if f and #comments_for(f.path) > 0 then table.insert(foot, { { "" } }) end
   table.insert(foot, { { " Enter open · D diff · g check out", "PRDim" } })
   if #lines > 0 then
     pcall(vim.api.nvim_buf_set_extmark, P.bufs.files, ns, #lines - 1, 0, { virt_lines = foot })
@@ -364,6 +485,8 @@ local function open_file()
   with_worktree(function(wt)
     vim.cmd("tabnew " .. vim.fn.fnameescape(wt .. "/" .. f.path))
     vim.bo.readonly = true
+    local first = comments_for(f.path)[1]
+    if first then pcall(vim.api.nvim_win_set_cursor, 0, { first.line, 0 }); vim.cmd("normal! zz") end
     vim.keymap.set("n", "q", "<cmd>tabclose<CR>", { buffer = 0, nowait = true, silent = true, desc = "Back to the PR board" })
   end)
 end
@@ -581,6 +704,7 @@ end
 -- Pick a review from the reviews folder, then open the board on it.
 function M.open()
   set_hl()
+  inline_autocmds()
   if P and alive(P) then
     vim.api.nvim_set_current_tabpage(P.tab)
     return

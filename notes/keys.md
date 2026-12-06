@@ -81,14 +81,14 @@ First pick a research from `~/notes/research/`, or `＋ New research…`. Top: t
 
 First pick a review: the folders in `~/notes/pr-reviews/`, written by the `pr-review` skill (give Claude Code or Codex a PR URL and ask for a review). No reviews means no board.
 
-Left: the changed files in the order to read them, with `+added −deleted`, and under the list the note on the file under the cursor. Middle: the analysis (summary, goal, what changed, history, risks, questions for the author). Right: the verdict, and a chat with the PR expert (Claude Code). It has read the analysis, can read the PR and the code, and can update `review.md`. It never runs the PR's code and never posts anything.
+Left: the changed files in the order to read them, with `+added −deleted` and `◆n` inline comments, and under the list the note and the comments on the file under the cursor. Middle: the analysis (summary, goal, what changed, history, risks, questions for the author). Right: the verdict, and a chat with the PR expert (Claude Code). It has read the analysis, can read the PR and the code, and can update `review.md`. It never runs the PR's code and never posts anything.
 
 The PR is checked out in its own worktree, `<clone>-reviews/pr-<n>`, detached at the PR's head; your checkout is never touched. Everything else stays in the review's folder: `review.md` and `chat.md`.
 
 | Keys | Action |
 |---|---|
-| `Enter` | Open the file under the cursor, read-only (`q` comes back) |
-| `D` | Diff the whole PR against its base, at that file (Diffview; `Space gq` closes it) |
+| `Enter` | Open the file under the cursor, read-only, at its first comment (`q` comes back) |
+| `D` | Diff the whole PR against its base, at that file (Diffview; `Space gq` closes it). The expert's comments show under their lines: bug, risk, question, nit, good |
 | `g` | Check the PR out, or update its worktree to the PR's latest commit |
 | `c` | Message the expert (`Enter` sends, `Esc` back to the files) |
 | `u` | New commits on the PR? Update the worktree and have the expert update the analysis |
