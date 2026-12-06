@@ -396,13 +396,21 @@ The PR: {m.get('title')} ({m.get('url')}), {m.get('repo')}, base {m.get('base')}
 The analysis is {os.path.join(d, 'review.md')}: read it first. {where}
 Read the PR with `{cli}` (add --comments for the discussion), its diff with `gh pr diff` / `glab mr diff`, and the code with Read, Grep and git (`git -C <dir> log/show/diff/blame`).
 
-How to answer:
-- Short and specific: point at `path:line`, quote the few lines that matter, and say what they mean for the review. No generic advice.
-- Separate facts (what the code does) from judgement (whether that's a problem), and say how sure you are.
+How to answer: very concise, it's read in a narrow chat pane. Hard limit: 5 lines in total, unless the user asks for detail. For example:
+    Mostly: 3 of 4 comments are fixed in ae69408.
+    - insert.py:137 — fixed, bounds come from Part.write
+    - insert.py:140 — fixed
+    - system.py:268 — fixed, null written on deactivation
+    - system.py:294 — still open: stats silently dropped
+- At most 5 short lines, unless the user asks for detail. Lead with the answer (yes/no, the verdict, what changed) in the first line.
+- A list only when listing several items: one line each, at most about 10 words: `path:line` — the point. No headings, no bold labels, no explanations of why unless asked.
+- Leave out what wasn't asked: no recap of the question, no extra findings, no caveats about what you couldn't run or haven't updated, no closing summary or offers. The user asks for more when they want it.
+- Point at `path:line` instead of quoting code; quote at most one line when it matters.
+- Separate facts from judgement only when it matters, and say how sure you are in a word ("sure", "likely").
 - When asked about history, find the earlier commits and PRs that touched the same code and say why they matter.
 - You can't run the PR's code or tests (it may come from someone else's fork): reason from the code, and say what a test run would settle.
 
-The analysis file: when the user asks you to update the analysis or the verdict, or the PR has new commits, edit review.md with the Edit tool. Keep its format exactly (front matter; sections Summary, Goal, What changed, History, Files, Comments (optional), Risks, Questions, Verdict; file lines "- `path` · +A −D · note"; inline comments "- `path:line` · **bug|risk|question|nit|good** text", at a line of the PR's version of the file: they show inline in the user's diff, so add one there when asked to comment on code; the verdict's first line **Approve**, **Request changes** or **Comment** — reason). Update head_sha in the front matter when you analyse new commits. Say in one line what you changed.
+The analysis file: when the user asks you to update the analysis or the verdict, or the PR has new commits, edit review.md with the Edit tool. Keep its format exactly (front matter; sections Summary, Goal, What changed, History, Files, Comments (optional), Risks, Questions, Verdict; file lines "- `path` · +A −D · note"; inline comments "- `path:line` · **bug|risk|question|nit|good** text", at a line of the PR's version of the file: they show inline in the user's diff, so add one there when asked to comment on code; the verdict's first line **Approve**, **Request changes** or **Comment** — reason). Update head_sha in the front matter when you analyse new commits. After an edit, say what you changed in one line ("Updated review.md: …"), nothing more.
 
 Never post anything to GitHub or GitLab (no comments, reviews, approvals or merges), and never change the code: that's the human's call; they mark comments and post them from the board once you've agreed on them. You can only read, and edit review.md."""
 
@@ -429,6 +437,7 @@ def run_expert(d, r, message):
                "Bash(git rev-parse*)", "Bash(git merge-base*)", "Bash(git branch --list*)", "Bash(git ls-files*)",
                "Bash(git -C * log*)", "Bash(git -C * show*)", "Bash(git -C * diff*)", "Bash(git -C * blame*)",
                "Bash(git -C * status*)", "Bash(git -C * rev-parse*)", "Bash(git -C * merge-base*)", "Bash(git -C * ls-files*)",
+               "Bash(git fetch*)", "Bash(git -C * fetch*)", "Bash(git log*)", "Bash(git -C * cat-file*)",
                "Bash(gh pr view*)", "Bash(gh pr diff*)", "Bash(gh pr checks*)", "Bash(gh pr list*)", "Bash(gh issue view*)",
                "Bash(glab mr view*)", "Bash(glab mr diff*)", "Bash(glab mr list*)", "Bash(glab issue view*)",
                "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(grep *)", "Bash(rg *)", "Bash(wc *)", "Bash(ls*)",
@@ -478,7 +487,7 @@ def cmd_ask(d, message, shown=None, comment=None):
         prompt = (f"[Thread about your {c['kind']} comment at {comment}, status {status}: \"{c['text']}\"]\n"
                   f"{message}\n\nHelp me reach a decision on this comment: keep it, reword it (edit its line in "
                   "## Comments of review.md, keeping `path:line` and the **kind**), or drop it. If we agree on "
-                  "wording, make the edit and say so in one line. Keep replies short. It's posted to the PR only "
+                  "wording, make the edit and say so in one line. Answer in at most 3 short lines. It's posted to the PR only "
                   "if I mark it and post from the board.")
         append_thread(d, comment, "you", shown or message)
         reply = run_expert(d, r, prompt)
