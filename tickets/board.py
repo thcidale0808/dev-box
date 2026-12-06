@@ -25,6 +25,7 @@ GitLab merge request), merged with `prmerge`; `merge_method:` merge (default), s
   board.py pr <ID> --plan P                       push the ticket's branch and open a pull request (body on stdin)
   board.py prcheck <ID> --plan P                  can the ticket's pull request be merged? (JSON)
   board.py prmerge <ID> --plan P                  merge the ticket's pull request on GitHub/GitLab, update main
+  board.py checks <ID> --plan P                   run the project's tests and linters in the ticket's worktree
   board.py cleanup <ID> --plan P                  after a merge: close the agent's tab, remove the worktree and branch
   board.py agents --plan P                        the task agent of each ticket, and the Coordinator chat (JSON)
   board.py approve <ID> --plan P [--decision APPROVE|DENY]   resolve the agent's approval prompt
@@ -40,6 +41,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -743,7 +745,7 @@ def merging_rules():
     if PLAN.get("merge") != "pr":
         return f"""Merging (you're the technical lead): you decide whether a ticket's branch can go into main, and you merge it yourself once the user has said to merge that ticket. A merge needs real reasons, not a feeling:
 - Run `{merge_cmd('mergecheck', '<ID>')}`: commits ahead, whether main moved, whether a rebase would conflict, an unclean worktree, open REVIEW: comments, the diff.
-- Then check the work: every Accept criterion has a test; the project's checks pass in the worktree (run them); the diff stays within the ticket's scope; the commit follows the repo's rules; nothing clashes with other tickets in flight.
+- Then check the work: every Accept criterion has a test; the project's checks pass in the worktree (run `{merge_cmd('checks', '<ID>')}`); the diff stays within the ticket's scope; the commit follows the repo's rules; nothing clashes with other tickets in flight.
 - If something fails, don't merge. Say exactly why (the failing test, the conflicting file, the missing criterion), what fixes it, and send that to the task agent with `→ <ID>:`. If main moved on, have the task agent rebase onto main in its worktree, then check again.
 - If it all holds and the user has given the go-ahead for that ticket, run `{merge_cmd('merge', '<ID>')}`. It only fast-forwards a clean main checkout and marks the ticket done in the plan; report the new main commit. If the user hasn't said to merge yet, tell them it's ready and why.
 - Merge only with the board's merge command (not `git merge`), never force anything, and never merge a ticket the user hasn't cleared.
@@ -753,7 +755,7 @@ Pull requests: when the user asks for one, run `{merge_cmd('pr', '<ID>')}` with 
     look = ("`glab mr view <branch>`, `glab mr diff <branch>`, `glab ci status -b <branch>`" if host == "GitLab"
             else "`gh pr view <branch>`, `gh pr checks <branch>`, `gh pr diff <branch>`")
     return f"""Merging (you're the technical lead): in this plan every ticket goes into main through a {host} pull request, and you open and merge it yourself with the board's commands. A merge needs real reasons, not a feeling:
-- When a ticket's commit is in, check the work: run `{merge_cmd('mergecheck', '<ID>')}` (commits ahead, whether main moved, rebase conflicts, an unclean worktree, open REVIEW: comments, the diff); every Accept criterion has a test; the project's checks pass in the worktree (run them); the diff stays within the ticket's scope; the commit follows the repo's rules. Ignore its notes about the main checkout: main moves through the pull request.
+- When a ticket's commit is in, check the work: run `{merge_cmd('mergecheck', '<ID>')}` (commits ahead, whether main moved, rebase conflicts, an unclean worktree, open REVIEW: comments, the diff); every Accept criterion has a test; the project's checks pass in the worktree (run `{merge_cmd('checks', '<ID>')}`); the diff stays within the ticket's scope; the commit follows the repo's rules. Ignore its notes about the main checkout: main moves through the pull request.
 - If something fails, say exactly why and what fixes it, and send that to the task agent with `→ <ID>:`. If main moved on, have the task agent rebase onto main in its worktree.
 - Once it holds, open the pull request: `{merge_cmd('pr', '<ID>')}` with the body on stdin (`<<'EOF'` … `EOF`): what the ticket delivers, how each Accept item is tested, manual checks, `Refs: <ID>`. It pushes only that ticket's branch (never main, never forced) and opens the PR titled with the branch's first commit subject. Note the PR URL in the ticket's Notes, set Status to `in review`, and give the user the link. Task agents can't push (their sandbox has no network): after a fix from review, check it and run the same `pr` command again to push it to the same PR.
 - Follow a PR with `{merge_cmd('prcheck', '<ID>')}` (state, checks, conflicts, review decision, whether the PR's head is the commit you checked) and {look}.
@@ -791,7 +793,7 @@ Cleaning up: when the user asks to clean up a merged ticket, run `{merge_cmd('cl
 
 Approvals: task agents run in a sandbox, so some actions stop at an approval prompt in their tab (most often a git commit, since the sandbox protects .git). You decide these. A message "[Approval request from the <ID> task agent]" shows you the agent's screen. Check before you answer:
 - Always re-read the worktree's CLAUDE.md or AGENTS.md first: the rules may have changed since the briefing, and the current files win over what you remember.
-- A commit: look at the worktree's diff (`git -C <worktree> diff HEAD` and `git -C <worktree> status`), check it against the ticket's Accept list, run the project's checks yourself (its test and lint commands from CLAUDE.md or AGENTS.md, inside the worktree), and check the commit message follows the repo's rules. Approve only if all of that holds; otherwise deny and say exactly what to fix.
+- A commit: look at the worktree's diff (`git -C <worktree> diff HEAD` and `git -C <worktree> status`), check it against the ticket's Accept list, run the project's checks yourself with `{merge_cmd('checks', '<ID>')}` (its tests, lint and format check in the worktree, uncommitted changes included), and check the commit message follows the repo's rules. Approve only if all of that holds; otherwise deny and say exactly what to fix.
 - A command inside the worktree (tests, installing dependencies into its virtualenv, formatting): approve if it's what the ticket needs.
 - Never approve a task agent's prompt that touches main or the main checkout, pushes, merges, rebases shared branches, deletes outside the worktree, or reaches outside the project. Merging is yours to do (see Merging); anything else like that goes to the user.
 End your reply with exactly one decision line: `APPROVE <ID>`, `DENY <ID>: <what the agent should do instead>`, or `ASK USER <ID>: <question>` when it's the user's call. You can also approve or deny later, after the user answers, with the same lines.
@@ -809,6 +811,8 @@ Starting task agents: when the user asks you to hand a ticket over, or agrees to
 ## Accept (checkable outcomes, each with a test)
 ## Constraints (stay in your worktree; the project's test, lint and format commands from its CLAUDE.md or AGENTS.md; commit rules; never edit the plan)
 ## Out of scope
+
+Your commands: run the project's checks only with the board's `checks` command, and git only as `git -C <path> …`. If a command you need is blocked, use the board's command for it, or tell the user in one line what's missing; never ask the user to change your permission settings.
 
 How you write: be very concise. At most 3 short lines (or a short list) unless the user asks for more or you're writing a briefing. Lead with the answer or the decision; no preamble, no restating the question or the board's state, no recap of what you did unless it matters, no closing offers ("let me know…"). One question at a time, with your recommendation.
 
@@ -868,6 +872,7 @@ def run_coordinator(prompt, session):
                f"Bash(python3 {os.path.realpath(__file__)} copy*)", "Bash(open https://*)",
                f"Bash(python3 {os.path.realpath(__file__)} prmerge *)",
                f"Bash(python3 {os.path.realpath(__file__)} cleanup *)",
+               f"Bash(python3 {os.path.realpath(__file__)} checks *)",
                "mcp__notes-search__search_learnings"]  # past learnings and retros, read-only
     dirs = {os.path.dirname(plan_file), os.path.dirname(os.path.abspath(PLAN["path"])),
             os.path.dirname(store_path(COORD))}  # briefings, handoff notes, the conversation log
@@ -1211,6 +1216,72 @@ def cmd_merge(tickets, tid):
     print(f"Merged {t['branch']} into {facts['main']} (fast-forward, {facts['ahead']} commit(s)); {facts['main']} is now "
           f"at {head}. {t['id']} is marked done in the plan. The worktree {t.get('worktree')} and its task agent are "
           "still there; clean them up with `cleanup` once the user asks.")
+
+
+def project_checks(wt):
+    """The project's test, lint and format checks, read-only, as commands to run in <wt>."""
+    has = lambda *names: any(os.path.exists(os.path.join(wt, n)) for n in names)  # noqa: E731
+    venv = next((os.path.join(d, ".venv", "bin") for d in (wt, PLAN.get("repo") or wt)
+                 if os.path.isfile(os.path.join(d, ".venv", "bin", "python"))), None)
+    cmds = []
+    if has("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini"):
+        py = os.path.join(venv, "python") if venv else "python3"
+        if subprocess.run([py, "-c", "import pytest"], capture_output=True, cwd=wt).returncode == 0:
+            cmds.append([py, "-m", "pytest", "-q"])
+        ruff = os.path.join(venv, "ruff") if venv and os.path.isfile(os.path.join(venv, "ruff")) else shutil.which("ruff")
+        if ruff:
+            cmds += [[ruff, "check", "."], [ruff, "format", "--check", "."]]
+    if has("package.json"):
+        try:
+            with open(os.path.join(wt, "package.json"), encoding="utf-8") as f:
+                scripts = json.load(f).get("scripts") or {}
+        except (OSError, ValueError):
+            scripts = {}
+        cmds += [["npm", "run", "--silent", n] for n in ("test", "lint") if n in scripts]
+    if has("go.mod"):
+        cmds += [["go", "test", "./..."], ["go", "vet", "./..."]]
+    if has("Cargo.toml"):
+        cmds += [["cargo", "test", "-q"]]
+    if not cmds and has("Makefile"):
+        cmds += [["make", "test"]]
+    return cmds
+
+
+def cmd_checks(tickets, tid):
+    """Run the project's checks in the ticket's worktree (as it is now, uncommitted changes included)."""
+    t = T.find(tickets, tid)
+    wt = t.get("worktree")
+    if not wt or not os.path.isdir(wt):
+        sys.exit(f"{t['id']} has no worktree.")
+    cmds = project_checks(wt)
+    if not cmds:
+        sys.exit(f"No checks found in {wt} (no pytest/ruff, npm test, go, cargo or make test).")
+    head = git_in(wt, "log", "-1", "--format=%h %s")[1]
+    dirty = len([ln for ln in git_in(wt, "status", "--porcelain")[1].splitlines() if ln.strip()])
+    out, failed = [f"{t['id']} checks in {home(wt)} at {head}" + (f" + {dirty} uncommitted file(s)" if dirty else "")], 0
+    env = dict(os.environ, NO_COLOR="1", PY_COLORS="0", FORCE_COLOR="0")
+    for c in cmds:
+        name = " ".join([os.path.basename(c[0])] + c[1:])
+        try:
+            res = subprocess.run(c, cwd=wt, capture_output=True, text=True, timeout=1200, env=env)
+            code, text = res.returncode, (res.stdout + res.stderr).strip()
+        except subprocess.TimeoutExpired:
+            code, text = 1, "timed out after 20 minutes"
+        except FileNotFoundError:
+            code, text = 1, f"{c[0]} isn't installed"
+        lines = text.splitlines()
+        if code == 0:
+            out.append(f"✓ {name}" + (f" — {lines[-1].strip('= ')}" if lines else ""))
+        else:
+            failed += 1
+            out.append(f"✗ {name} (exit {code})")
+            out += ["    " + ln for ln in lines[-25:]]
+    print("\n".join(out))
+    sys.exit(1 if failed else 0)
+
+
+def home(p):
+    return p.replace(os.path.expanduser("~"), "~", 1) if p else p
 
 
 def copy_to_clipboard(text):
@@ -1747,6 +1818,8 @@ def main(argv):
         cmd_mergecheck(tickets, argv[1].upper())
     elif cmd == "merge" and len(argv) > 1:
         cmd_merge(tickets, argv[1].upper())
+    elif cmd == "checks" and len(argv) > 1:
+        cmd_checks(tickets, argv[1].upper())
     elif cmd == "cleanup" and len(argv) > 1:
         cmd_cleanup(tickets, argv[1].upper())
     elif cmd == "pr" and len(argv) > 1:
