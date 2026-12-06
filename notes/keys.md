@@ -111,7 +111,7 @@ In the diff (`D`) and in opened files (`Enter`):
 
 In a comment's thread (bottom panel): `i` or `Enter` reply (`Enter` sends, `Esc` back to the code, `Tab` between thread and input) · `x` drop / reopen it · `S` comments to post · `q` close.
 
-Posting (`S` anywhere): a list of every comment with its status: `[x]` marked to post, `[ ]` not marked, `[-]` dropped, `[✓]` posted. `Space` marks / unmarks, `a` all, `n` none; the full text of the comment under the cursor shows below. `Enter` on the `[ Post N marked comments ]` button (or `P`) asks for an optional review message, confirms, and posts them as one review on the PR (one notification for the author); the link is copied. Marks are saved, so you can mark as you go. The expert can reword the comment as you agree; each thread is kept in `threads/<file>-<line>.md` in the review's folder, with its status (open, dropped, posted) and link.
+Posting (`S` anywhere): a list of every comment with its status: `[x]` marked to post, `[ ]` not marked, `[-]` dropped, `[✓]` posted. `Space` marks / unmarks, `a` all, `n` none; the full text of the comment under the cursor shows below. `Enter` on the `[ Post N marked comments ]` button (or `P`) confirms and posts them as one review on the PR: only the inline comments, no summary comment (one notification for the author); the link is copied. Marks are saved, so you can mark as you go. The expert can reword the comment as you agree; each thread is kept in `threads/<file>-<line>.md` in the review's folder, with its status (open, dropped, posted) and link.
 | `?` / `g?` | These keys / Diffview's own keys |
 
 ## Neovim: Python formatting (ruff)

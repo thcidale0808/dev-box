@@ -929,8 +929,8 @@ function M._post_list()
   local function post()
     local n = #marked()
     if n == 0 or busy then return end
-    vim.ui.input({ prompt = "Review message (optional, Enter for none): " }, function(msg)
-      if msg == nil then return end
+    do
+      local msg = ""
       local moved = P.status and P.status.updated and " The PR has new commits since the analysis: lines may have moved." or ""
       vim.ui.select({ "Post them", "Cancel" }, {
         prompt = string.format("Post %d comment%s to %s as one review?%s", n, n > 1 and "s" or "", P.data.meta.url, moved),
@@ -950,7 +950,7 @@ function M._post_list()
           reload(true, render)
         end)
       end)
-    end)
+    end
   end
 
   local function map(lhs, fn) vim.keymap.set("n", lhs, fn, { buffer = buf, nowait = true, silent = true }) end

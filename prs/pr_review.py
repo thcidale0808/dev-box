@@ -18,7 +18,8 @@ Each review lives in its own folder, $PR_REVIEWS_DIR/<owner>-<repo>-<number>/ (d
                                          T is what the chat shows; --comment: the turn belongs to that comment's thread
   pr_review.py comment-status <dir> <path:line> open|post|dropped   set a comment's status (post: marked to post)
   pr_review.py post <dir>                post every comment marked to post, as one review on the PR (GitHub;
-                                         one discussion each on GitLab); the review message on stdin (JSON)
+                                         one discussion each on GitLab); only the inline comments, unless a
+                                         review message comes on stdin (JSON)
 
 A comment's discussion is kept in threads/<path>-<line>.md, with its status (open, post, dropped, posted)
 and, once posted, its link.
@@ -536,14 +537,31 @@ def cmd_post(d, message):
             if c["end"] != c["line"]:
                 x.update(start_line=c["line"], start_side="RIGHT")
             comments.append(x)
-        payload = {"commit_id": sha, "event": "COMMENT", "comments": comments,
-                   "body": message.strip() or f"{len(comments)} comment{'s' if len(comments) > 1 else ''} inline."}
+        # one review holding only the inline comments: no summary comment unless a message is given
+        payload = {"commit_id": sha, "event": "COMMENT", "comments": comments}
+        if message.strip():
+            payload["body"] = message.strip()
         res = subprocess.run(["gh", "api", "-X", "POST", f"repos/{m['repo']}/pulls/{m['number']}/reviews",
                               "--input", "-"], input=json.dumps(payload), capture_output=True, text=True)
-        if res.returncode:
+        if res.returncode == 0:
+            review_url = json.loads(res.stdout or "{}").get("html_url") or m["url"]
+            posted = [(c, review_url) for c in marked]
+        elif "body" in (res.stderr + res.stdout).lower() and not message.strip():
+            # GitHub wants a body on this review: post each comment on its own line instead, still no summary
+            for c, x in zip(marked, comments):
+                args = ["gh", "api", "-X", "POST", f"repos/{m['repo']}/pulls/{m['number']}/comments",
+                        "-f", f"body={x['body']}", "-f", f"commit_id={sha}", "-f", f"path={x['path']}",
+                        "-F", f"line={x['line']}", "-f", "side=RIGHT"]
+                if "start_line" in x:
+                    args += ["-F", f"start_line={x['start_line']}", "-f", "start_side=RIGHT"]
+                r2 = subprocess.run(args, capture_output=True, text=True)
+                if r2.returncode:
+                    sys.exit(f"Posted {len(posted)} of {len(marked)}; {c['path']}:{c['line']} failed: "
+                             + ((r2.stderr or r2.stdout).strip() or f"exit {r2.returncode}"))
+                posted.append((c, json.loads(r2.stdout or "{}").get("html_url") or m["url"]))
+            review_url = posted[0][1] if posted else m["url"]
+        else:
             sys.exit("Couldn't post the review: " + ((res.stderr or res.stdout).strip() or f"exit {res.returncode}"))
-        review_url = json.loads(res.stdout or "{}").get("html_url") or m["url"]
-        posted = [(c, review_url) for c in marked]
     now_ = time.strftime("%Y-%m-%d %H:%M")
     for c, url in posted:
         key = f"{c['path']}:{c['line']}"

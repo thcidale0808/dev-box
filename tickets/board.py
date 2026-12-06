@@ -24,6 +24,7 @@ GitLab merge request), merged with `prmerge`; `merge_method:` merge (default), s
   board.py merge <ID> --plan P                    fast-forward main to it and mark the ticket done
   board.py pr <ID> --plan P                       push the ticket's branch and open a pull request (body on stdin)
   board.py prcheck <ID> --plan P                  can the ticket's pull request be merged? (JSON)
+  board.py prcomments <ID> --plan P               the ticket's PR review threads and comments (read-only)
   board.py prmerge <ID> --plan P                  merge the ticket's pull request on GitHub/GitLab, update main
   board.py checks <ID> --plan P                   run the project's tests and linters in the ticket's worktree
   board.py cleanup <ID> --plan P                  after a merge: close the agent's tab, remove the worktree and branch
@@ -759,6 +760,7 @@ Pull requests: when the user asks for one, run `{merge_cmd('pr', '<ID>')}` with 
 - If something fails, say exactly why and what fixes it, and send that to the task agent with `→ <ID>:`. If main moved on, have the task agent rebase onto main in its worktree.
 - Once it holds, open the pull request: `{merge_cmd('pr', '<ID>')}` with the body on stdin (`<<'EOF'` … `EOF`): what the ticket delivers, how each Accept item is tested, manual checks, `Refs: <ID>`. It pushes only that ticket's branch (never main, never forced) and opens the PR titled with the branch's first commit subject. Note the PR URL in the ticket's Notes, set Status to `in review`, and give the user the link. Task agents can't push (their sandbox has no network): after a fix from review, check it and run the same `pr` command again to push it to the same PR.
 - Follow a PR with `{merge_cmd('prcheck', '<ID>')}` (state, checks, conflicts, review decision, whether the PR's head is the commit you checked) and {look}.
+- Read its review comments with `{merge_cmd('prcomments', '<ID>')}`: every review thread with its file and line, whether it's resolved, and the conversation, plus the other comments. When the user mentions comments or asks you to address them, read them there yourself; never ask the user to paste them. Send the open threads to the task agent with `→ <ID>:` (file:line and what to change), check its fix, then push it to the same PR with `pr`.
 - Merge only when the user has said to merge that ticket: run `{merge_cmd('prmerge', '<ID>')}`. It refuses a draft, failing or running checks, conflicts, requested changes, or a PR whose head isn't the local branch; it merges on {host} at exactly that commit ({PLAN.get('merge_method') or 'merge'}), fast-forwards the local main when it can and marks the ticket done. Report the result and add the merge to the ticket's Notes. If the user hasn't said to merge yet, tell them it's ready and why.
 - Never merge any other way: not `git merge`, not the local merge command (it refuses in this plan), not {host}'s web UI on the user's behalf. Never force anything, never use admin overrides, and never merge a ticket the user hasn't cleared."""
 
@@ -869,6 +871,7 @@ def run_coordinator(prompt, session):
                f"Bash(python3 {os.path.realpath(__file__)} merge *)",
                f"Bash(python3 {os.path.realpath(__file__)} pr *)",
                f"Bash(python3 {os.path.realpath(__file__)} prcheck *)",
+               f"Bash(python3 {os.path.realpath(__file__)} prcomments *)",
                f"Bash(python3 {os.path.realpath(__file__)} copy*)", "Bash(open https://*)",
                f"Bash(python3 {os.path.realpath(__file__)} prmerge *)",
                f"Bash(python3 {os.path.realpath(__file__)} cleanup *)",
@@ -1422,6 +1425,58 @@ def pr_facts(t):
     return facts
 
 
+PR_THREADS = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    reviewThreads(first: 100) { nodes { isResolved isOutdated path line startLine
+      comments(first: 50) { nodes { author { login } body createdAt } } } }
+    reviews(first: 50) { nodes { author { login } state body submittedAt } }
+    comments(first: 100) { nodes { author { login } body createdAt } } } } }"""
+
+
+def cmd_prcomments(tickets, tid):
+    """The ticket's PR review threads (path, line, resolved, the conversation) and its other comments."""
+    t = T.find(tickets, tid)
+    repo, branch = ticket_branch(t)
+    info = pr_info(repo, branch)
+    if not info:
+        sys.exit(f"{branch} has no pull request.")
+    out = [f"{info['url']} ({info['state']})"]
+    if forge(repo) == "gitlab":
+        code, text = run_cli(["glab", "mr", "view", branch, "--comments"], repo)
+        if code:
+            sys.exit(f"glab couldn't read the comments: {text}")
+        print("\n".join(out) + "\n\n" + text)
+        return
+    m = re.search(r"github\.com/([^/]+)/([^/]+)/pull/(\d+)", info["url"] or "")
+    if not m:
+        sys.exit(f"Not a GitHub pull request: {info['url']}")
+    code, text = run_cli(["gh", "api", "graphql", "-f", f"query={PR_THREADS}", "-F", f"owner={m.group(1)}",
+                          "-F", f"name={m.group(2)}", "-F", f"number={m.group(3)}"], repo)
+    if code:
+        sys.exit(f"gh couldn't read the comments: {text}")
+    pr = json.loads(text)["data"]["repository"]["pullRequest"]
+    threads = pr["reviewThreads"]["nodes"]
+    open_ = [x for x in threads if not x["isResolved"]]
+    out.append(f"Review threads: {len(open_)} open, {len(threads) - len(open_)} resolved")
+    for x in sorted(threads, key=lambda x: (x["isResolved"], x["path"], x["line"] or 0)):
+        span = x.get("startLine") and x["startLine"] != x["line"]
+        where = f"{x['path']}:{x['startLine']}-{x['line']}" if span else f"{x['path']}:{x['line'] or '?'}"
+        flags = ("resolved" if x["isResolved"] else "OPEN") + (", outdated" if x["isOutdated"] else "")
+        out.append(f"\n[{flags}] {where}")
+        for c in x["comments"]["nodes"]:
+            who = (c.get("author") or {}).get("login", "?")
+            out.append(f"  {who}: " + c["body"].strip().replace("\n", "\n    "))
+    summaries = [r for r in pr["reviews"]["nodes"] if (r.get("body") or "").strip()]
+    general = pr["comments"]["nodes"]
+    if summaries or general:
+        out.append("\nOther comments:")
+        for r in summaries:
+            out.append(f"  {(r.get('author') or {}).get('login', '?')} ({r['state'].lower()} review): {r['body'].strip()}")
+        for c in general:
+            out.append(f"  {(c.get('author') or {}).get('login', '?')}: {c['body'].strip()}")
+    print("\n".join(out))
+
+
 def cmd_prcheck(tickets, tid):
     print(json.dumps(pr_facts(T.find(tickets, tid)), indent=1))
 
@@ -1824,6 +1879,8 @@ def main(argv):
         cmd_cleanup(tickets, argv[1].upper())
     elif cmd == "pr" and len(argv) > 1:
         cmd_pr(tickets, argv[1].upper(), sys.stdin.read())
+    elif cmd == "prcomments" and len(argv) > 1:
+        cmd_prcomments(tickets, argv[1].upper())
     elif cmd == "prcheck" and len(argv) > 1:
         cmd_prcheck(tickets, argv[1].upper())
     elif cmd == "prmerge" and len(argv) > 1:
