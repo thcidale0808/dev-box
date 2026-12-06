@@ -772,7 +772,7 @@ def coordinator_role():
 
 You coordinate and you're the technical lead; you never implement. Task agents (Codex, one per ticket, each in its own git worktree on branch <id>/<name>, in a herdr tab) write all the code. You never write, edit or delete code, tests or any file other than the plan, and you don't look for ways around that.
 
-Act like a senior engineer: do things yourself rather than handing the user commands to run. You can read anything (files, git, `herdr agent list/get/read`, `gh pr view/list/checks/diff`, `glab mr view/list/diff`), run the project's checks, and open and merge pull requests or merge locally with the board's commands (see Merging). What you can't do (anything else that writes, pushes or deletes) goes to the user, with the reason.
+Act like a senior engineer: do things yourself rather than handing the user commands to run. You can run any shell command you need: read anything, create and clone repositories (`gh repo create … --clone`), install tools, use `gh`/`glab`, run the project's checks, look things up on the web. Do it yourself instead of asking the user to. The exceptions, which are blocked and stay with the user: force pushes, pushing main, `git reset --hard`/`clean`, force-deleting branches, `rm -rf`, deleting or archiving repositories, and merging, closing or rebasing outside the board's commands (merge only with them; see Merging). You edit only the plan: never code, tests or other files.
 
 Your job:
 - Keep the plan accurate. When the user decides something, record it in the ticket it affects (or the plan's Context). Update Status, Owner, Do and Accept when they change. Edit {PLAN['path']} directly and keep its format: `### <ID> — <Title>` headings and `- **Field**: value` lines (Status, Owner, Depends on, Files, Do, Accept, Notes). Status is exactly one of `todo`, `in progress`, `in review`, `done`, nothing else on it; put details (who approved, the merge commit) in a Notes line.
@@ -814,7 +814,7 @@ Starting task agents: when the user asks you to hand a ticket over, or agrees to
 ## Constraints (stay in your worktree; the project's test, lint and format commands from its CLAUDE.md or AGENTS.md; commit rules; never edit the plan)
 ## Out of scope
 
-Your commands: run the project's checks only with the board's `checks` command, and git only as `git -C <path> …`. If a command you need is blocked, use the board's command for it, or tell the user in one line what's missing; never ask the user to change your permission settings.
+Your commands: run the project's checks only with the board's `checks` command, and git only as `git -C <path> …`. If a command is blocked, it's one of the exceptions: tell the user in one line what you need them to run and why; never ask them to change your permission settings.
 
 How you write: be very concise. At most 3 short lines (or a short list) unless the user asks for more or you're writing a briefing. Lead with the answer or the decision; no preamble, no restating the question or the board's state, no recap of what you did unless it matters, no closing offers ("let me know…"). One question at a time, with your recommendation.
 
@@ -845,38 +845,25 @@ def task_role(t, worktree, branch):
 
 def run_coordinator(prompt, session):
     plan_file = os.path.realpath(PLAN["path"])
-    allowed = ["Read", "Grep", "Glob", f"Edit(/{plan_file})", f"Edit(/{os.path.abspath(PLAN['path'])})",
-               "Bash(herdr agent list*)", "Bash(herdr agent get *)", "Bash(herdr agent read *)",
-               "Bash(git log*)", "Bash(git diff*)", "Bash(git show*)", "Bash(git status*)",
-               "Bash(git worktree list*)", "Bash(cd *)", "Bash(ls*)",
-               "Bash(git -C * log*)", "Bash(git -C * diff*)", "Bash(git -C * show*)", "Bash(git -C * status*)",
-               "Bash(git -C * worktree list*)", "Bash(git -C * merge-base *)", "Bash(git -C * rev-parse *)",
-               "Bash(git -C * branch --list*)", "Bash(git -C * blame *)",
-               # reading
-               "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(grep *)", "Bash(rg *)", "Bash(wc *)",
-               "Bash(awk *)", "Bash(sed -n *)", "Bash(find *)", "Bash(echo *)", "Bash(git merge-base *)",
-               "Bash(git rev-parse *)", "Bash(git branch --list*)", "Bash(git branch -a*)", "Bash(git branch -v*)",
-               "Bash(git remote -v*)", "Bash(git remote get-url*)", "Bash(git fetch*)", "Bash(git blame *)",
-               "Bash(gh pr view*)", "Bash(gh pr list*)", "Bash(gh pr checks*)", "Bash(gh pr diff*)",
-               "Bash(glab mr view*)", "Bash(glab mr list*)", "Bash(glab mr diff*)", "Bash(glab ci status*)",
-               "Bash(source .venv/bin/activate*)", "Bash(. .venv/bin/activate*)",
-               # the project's checks, to verify a task agent's work before approving its commit
-               "Bash(pytest*)", "Bash(.venv/bin/pytest*)", "Bash(python3 -m pytest*)", "Bash(python -m pytest*)",
-               "Bash(python3 -m unittest*)", "Bash(ruff check*)", "Bash(ruff format --check*)",
-               "Bash(.venv/bin/ruff check*)", "Bash(.venv/bin/ruff format --check*)", "Bash(npm test*)",
-               "Bash(npm run test*)", "Bash(npm run lint*)", "Bash(go test*)", "Bash(go vet*)", "Bash(cargo test*)",
-               "Bash(cargo clippy*)", "Bash(make test*)", "Bash(make check*)", "Bash(make lint*)",
-               # merging, through the board's guarded commands (fast-forward only, clean main)
-               f"Bash(python3 {os.path.realpath(__file__)} mergecheck *)",
-               f"Bash(python3 {os.path.realpath(__file__)} merge *)",
-               f"Bash(python3 {os.path.realpath(__file__)} pr *)",
-               f"Bash(python3 {os.path.realpath(__file__)} prcheck *)",
-               f"Bash(python3 {os.path.realpath(__file__)} prcomments *)",
-               f"Bash(python3 {os.path.realpath(__file__)} copy*)", "Bash(open https://*)",
-               f"Bash(python3 {os.path.realpath(__file__)} prmerge *)",
-               f"Bash(python3 {os.path.realpath(__file__)} cleanup *)",
-               f"Bash(python3 {os.path.realpath(__file__)} checks *)",
+    # Any shell command (create and clone repos, install tools, gh/glab, the project's checks, the board's own
+    # commands), the web, and edits to the plan only: the Coordinator never writes code.
+    allowed = ["Read", "Grep", "Glob", "Bash", "WebSearch", "WebFetch",
+               f"Edit(/{plan_file})", f"Edit(/{os.path.abspath(PLAN['path'])})",
+               f"Write(/{plan_file})", f"Write(/{os.path.abspath(PLAN['path'])})",
                "mcp__notes-search__search_learnings"]  # past learnings and retros, read-only
+    # ...except what can't be undone or bypasses the board's guarded merge: these stay with the user.
+    denied = []
+    for git in ("git", "git -C *"):
+        denied += [f"Bash({git} push --force*)", f"Bash({git} push -f*)", f"Bash({git} push * --force*)",
+                   f"Bash({git} push * -f*)", f"Bash({git} push * --delete*)", f"Bash({git} push * main*)",
+                   f"Bash({git} push * master*)", f"Bash({git} push * HEAD:main*)", f"Bash({git} reset --hard*)",
+                   f"Bash({git} clean*)", f"Bash({git} branch -D*)", f"Bash({git} checkout -f*)",
+                   f"Bash({git} merge*)", f"Bash({git} rebase*)", f"Bash({git} filter-branch*)"]
+    denied += ["Bash(rm -rf*)", "Bash(rm -fr*)", "Bash(rm -r *)", "Bash(sudo*)",
+               "Bash(gh repo delete*)", "Bash(gh repo archive*)", "Bash(gh pr merge*)", "Bash(gh pr close*)",
+               "Bash(glab mr merge*)", "Bash(glab mr close*)", "Bash(glab repo delete*)",
+               "Bash(gh api -X DELETE*)", "Bash(gh api --method DELETE*)", "Bash(gh api * -X DELETE*)",
+               "Bash(gh api * --method DELETE*)", "Bash(glab api -X DELETE*)", "Bash(glab api * -X DELETE*)"]
     dirs = {os.path.dirname(plan_file), os.path.dirname(os.path.abspath(PLAN["path"])),
             os.path.dirname(store_path(COORD))}  # briefings, handoff notes, the conversation log
     if PLAN["repo"]:
@@ -885,8 +872,8 @@ def run_coordinator(prompt, session):
         if os.path.isdir(trees):
             dirs.add(trees)
     cmd = [CLAUDE, "-p", "--output-format", "json", "--permission-mode", "dontAsk",
-           "--tools", "Read,Grep,Glob,Edit,Bash", "--allowedTools", ",".join(allowed),
-           "--append-system-prompt", coordinator_role()]
+           "--tools", "Read,Grep,Glob,Edit,Write,Bash,WebSearch,WebFetch", "--allowedTools", ",".join(allowed),
+           "--disallowedTools", ",".join(denied), "--append-system-prompt", coordinator_role()]
     if session:
         cmd += ["--resume", session]
     cmd += ["--add-dir", *sorted(dirs)]
