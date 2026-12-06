@@ -84,4 +84,6 @@ Everything stays in `~/notes/research/<slug>/`: `research.md`, `chat.md` and the
 4. `Enter` on a file opens it, and `D` diffs the PR against its base. Both first check the PR out (or `g` does it) into its own worktree, `<clone>-reviews/pr-<n>`, detached at the PR's head, so your own checkout is never touched.
 5. `u` checks for new commits on the PR, updates the worktree, and has the expert update the analysis. `V` asks it to reassess the verdict.
 
-Everything a review produces stays in its folder: `review.md` and `chat.md` (plus `.session.json`, the expert's session). The expert only reads, and edits `review.md`. It never runs the PR's code and never posts to GitHub or GitLab.
+6. Each comment has a thread: `]m` / `c` in the diff open it at the bottom. Discuss it with the expert, who rewords it as you agree, then `P` posts it as a review comment on its line of the PR (after you confirm), or `x` drops it.
+
+Everything a review produces stays in its folder: `review.md`, `chat.md` and `threads/<file>-<line>.md` (plus `.session.json`, the expert's session). The expert only reads, and edits `review.md`. It never runs the PR's code and never posts to GitHub or GitLab: only `P` does, after you confirm.

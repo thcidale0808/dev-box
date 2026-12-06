@@ -93,9 +93,23 @@ The PR is checked out in its own worktree, `<clone>-reviews/pr-<n>`, detached at
 | `c` | Message the expert (`Enter` sends, `Esc` back to the files) |
 | `u` | New commits on the PR? Update the worktree and have the expert update the analysis |
 | `V` | Ask the expert to reassess the verdict |
+| `m` | Open one of the selected file's comments, with its thread |
+| `?` | All the keys |
 | `o` / `e` / `L` | Open the PR in the browser / edit `review.md` / lazygit in the review worktree |
 | `Tab` / `Shift-Tab` | Next / previous pane |
 | `r` / `p` / `q` | Reload / switch review / close |
+
+In the diff (`D`) and in opened files (`Enter`):
+
+| Keys | Action |
+|---|---|
+| `]m` / `[m` | Next / previous review comment (opens its thread at the bottom; the thread follows the cursor) |
+| `c` | Discuss the comment at the cursor in its thread |
+| `a` | Ask the expert about the line at the cursor; it adds a comment there if it deserves one |
+| `q` | Close the thread, then back to the board (closes the diff) |
+
+In a comment's thread (bottom panel): `i` or `Enter` reply (`Enter` sends, `Esc` back to the code, `Tab` between thread and input) · `P` post the comment to the PR on its line (asks first; the link is copied) · `x` drop / reopen it · `q` close. The expert can reword the comment as you agree; each thread is kept in `threads/<file>-<line>.md` in the review's folder, with its status (open, dropped, posted) and link.
+| `?` / `g?` | These keys / Diffview's own keys |
 
 ## Neovim: Python formatting (ruff)
 

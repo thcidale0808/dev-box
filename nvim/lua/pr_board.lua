@@ -60,6 +60,7 @@ local function set_hl()
   hl(0, "PRKNote", { fg = "#7aa2f7", bold = true })
   hl(0, "PRInline", { fg = "#c0caf5", bg = "#1f2335", italic = true })
   hl(0, "PRInlineBar", { fg = "#bb9af7", bg = "#1f2335" })
+  hl(0, "PRInlineDropped", { fg = "#565f89", bg = "#1f2335", strikethrough = true })
 end
 
 -- ---------------------------------------------------------------------------
@@ -167,12 +168,19 @@ end
 
 local function comment_lines(c, width)
   local k = KIND[c.kind] or KIND.note
+  local status = nonil(c.status) or "open"
   local where = c["end"] ~= c.line and string.format(" (lines %d-%d)", c.line, c["end"]) or ""
+  local tag = status == "posted" and "  ✓ posted" or (status == "dropped" and "  ✗ dropped" or "")
+  local n = #(c.messages or {})
+  if n > 0 then tag = tag .. "  · " .. n .. " in thread" end
+  local text_hl = status == "dropped" and "PRInlineDropped" or "PRInline"
   local body = wrap(c.text .. where, math.max(30, width - #k[1] - 8))
   local out = {}
   for i, l in ipairs(body) do
     local label = i == 1 and (" " .. k[1] .. " ") or string.rep(" ", #k[1] + 2)
-    table.insert(out, { { "  ▎", "PRInlineBar" }, { label, k[2] }, { l .. " ", "PRInline" } })
+    local line = { { "  ▎", "PRInlineBar" }, { label, status == "dropped" and "PRKNit" or k[2] }, { l .. " ", text_hl } }
+    if i == #body and tag ~= "" then table.insert(line, { tag, status == "posted" and "PRKGood" or "PRDim" }) end
+    table.insert(out, line)
   end
   return out
 end
@@ -202,6 +210,7 @@ local function decorate_tab()
     local buf = vim.api.nvim_win_get_buf(w)
     local path = head_path(buf)
     local list = path and comments_for(path) or {}
+    if path then M._comment_keys(buf, path, w) end
     if #list > 0 then
       vim.api.nvim_buf_clear_namespace(buf, inline_ns, 0, -1)
       local other
@@ -235,6 +244,10 @@ local function inline_autocmds()
     callback = function() vim.schedule(decorate_tab) end })
   vim.api.nvim_create_autocmd("BufWinEnter", { group = grp, callback = function(ev)
     if head_path(ev.buf) then vim.schedule(decorate_tab) end
+    if vim.t.pr_board_diff then vim.schedule(function() M._diff_tab_keys() end) end
+  end })
+  vim.api.nvim_create_autocmd({ "WinEnter", "BufEnter" }, { group = grp, callback = function()
+    if vim.t.pr_board_diff then M._diff_tab_keys() end
   end })
 end
 
@@ -284,7 +297,7 @@ local function render_files()
     end
   end
   if f and #comments_for(f.path) > 0 then table.insert(foot, { { "" } }) end
-  table.insert(foot, { { " Enter open · D diff · g check out", "PRDim" } })
+  table.insert(foot, { { " Enter open · D diff · m ask about a comment · ? keys", "PRDim" } })
   if #lines > 0 then
     pcall(vim.api.nvim_buf_set_extmark, P.bufs.files, ns, #lines - 1, 0, { virt_lines = foot })
   end
@@ -400,7 +413,7 @@ end
 
 local function review_mtime() return vim.fn.getftime(P.dir .. "/review.md") end
 
-local function reload(quiet)
+local function reload(quiet, cb)
   local p = P
   backend({ "data", p.dir }, nil, function(res)
     if not alive(p) then return end
@@ -411,6 +424,8 @@ local function reload(quiet)
     end
     p.data, p.mtime = data, review_mtime()
     render()
+    if M._after_reload then M._after_reload() end
+    if cb then cb() end
   end)
 end
 
@@ -460,19 +475,23 @@ local function with_worktree(cb)
   checkout(cb)
 end
 
-local function ask(text, shown)
+local function ask(text, shown, on_reply, comment)
   local p = P
   if p.jobs.ask then return vim.notify("The expert is still answering; wait for it.") end
-  p.jobs.ask = { started = os.time(), text = shown or text }
+  p.jobs.ask = { started = os.time(), text = shown or text, comment = comment }
   render_chat()
-  backend({ "ask", p.dir }, text, function(res)
+  local args = { "ask", p.dir }
+  if shown then vim.list_extend(args, { "--shown", shown }) end
+  if comment then vim.list_extend(args, { "--comment", comment }) end
+  backend(args, text, function(res)
     if not alive(p) then return end
     p.jobs.ask = nil
     local ok, out = pcall(vim.json.decode, res.stdout or "")
     if res.code ~= 0 or not ok then
       vim.notify("Expert: " .. err_of(res), vim.log.levels.ERROR)
-    elseif out.review_updated then
-      vim.notify("The expert updated review.md.")
+    else
+      if out.review_updated then vim.notify("The expert updated review.md.") end
+      if on_reply then on_reply(out.reply) end
     end
     reload()
   end)
@@ -488,6 +507,7 @@ local function open_file()
     local first = comments_for(f.path)[1]
     if first then pcall(vim.api.nvim_win_set_cursor, 0, { first.line, 0 }); vim.cmd("normal! zz") end
     vim.keymap.set("n", "q", "<cmd>tabclose<CR>", { buffer = 0, nowait = true, silent = true, desc = "Back to the PR board" })
+    M._comment_keys(vim.api.nvim_get_current_buf(), f.path, 0)
   end)
 end
 
@@ -498,7 +518,10 @@ local function diff()
     local cmd = "DiffviewOpen -C" .. vim.fn.fnameescape(wt) .. " " .. base .. "...HEAD"
     if f then cmd = cmd .. " --selected-file=" .. vim.fn.fnameescape(wt .. "/" .. f.path) end
     local ok, err = pcall(vim.cmd, cmd)
-    if not ok then vim.notify("Diffview: " .. tostring(err), vim.log.levels.ERROR) end
+    if not ok then return vim.notify("Diffview: " .. tostring(err), vim.log.levels.ERROR) end
+    vim.t.pr_board_diff = true
+    vim.schedule(M._diff_tab_keys)
+    vim.notify("q back to the board · ]m next comment · c ask about it · ? keys")
   end)
 end
 
@@ -519,6 +542,413 @@ end
 local function reassess()
   ask("Reassess the verdict. Re-read the diff and our conversation; if it should change, update the Verdict "
     .. "section of review.md. Then tell me the verdict and the reasons in a few lines.", "Reassess the verdict.")
+end
+
+-- ---------------------------------------------------------------------------
+-- Keys overview, and the expert's comments in the diff and in opened files
+-- ---------------------------------------------------------------------------
+
+local function popup(title, lines, groups)
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "wipe"
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  for _, g in ipairs(groups or {}) do mark(buf, g[1], g[2], g[3], g[4]) end
+  vim.bo[buf].modifiable = false
+  local w = 0
+  for _, l in ipairs(lines) do w = math.max(w, vim.fn.strdisplaywidth(l)) end
+  w = math.min(w + 2, vim.o.columns - 8)
+  local h = math.min(#lines, vim.o.lines - 6)
+  local win = vim.api.nvim_open_win(buf, true, { relative = "editor", row = math.floor((vim.o.lines - h) / 2) - 1,
+    col = math.floor((vim.o.columns - w) / 2), width = w, height = h, border = "rounded",
+    title = " " .. title .. " ", title_pos = "center", footer = " q close ", footer_pos = "right" })
+  vim.wo[win].wrap, vim.wo[win].linebreak, vim.wo[win].cursorline = true, true, false
+  for _, lhs in ipairs({ "q", "<Esc>", "?" }) do
+    vim.keymap.set("n", lhs, function() pcall(vim.api.nvim_win_close, win, true) end, { buffer = buf, nowait = true })
+  end
+  return win
+end
+
+local HELP = {
+  { "Board", {
+    { "Enter", "open the file under the cursor, at its first comment" },
+    { "D", "diff of the whole PR, at that file (comments inline)" },
+    { "m", "open one of this file's comments and its thread" },
+    { "c", "message the expert" },
+    { "g", "check the PR out / update its worktree" },
+    { "u", "new commits? update the worktree and the analysis" },
+    { "V", "ask the expert to reassess the verdict" },
+    { "o / e / L", "open in the browser / edit review.md / lazygit" },
+    { "Tab", "next pane" },
+    { "p / r / q", "another review / reload / close" },
+  } },
+  { "In the diff (D) and opened files (Enter)", {
+    { "]m / [m", "next / previous comment (the thread follows)" },
+    { "c", "discuss the comment at the cursor (opens its thread)" },
+    { "a", "ask the expert about this line (and add a comment if needed)" },
+    { "q", "close the thread, then back to the board" },
+  } },
+  { "In a comment's thread", {
+    { "i / Enter", "reply (Enter sends, Esc back to the code)" },
+    { "P", "post the comment to the PR, on its line (asks first)" },
+    { "x", "drop the comment / reopen it" },
+    { "]m / [m", "next / previous comment" },
+    { "q", "close the thread" },
+    { "?", "these keys" },
+    { "g?", "Diffview's own keys (in the diff)" },
+    { "]c / [c", "next / previous change" },
+  } },
+}
+
+local function help()
+  local lines, groups = {}, {}
+  for gi, sec in ipairs(HELP) do
+    if gi > 1 then table.insert(lines, "") end
+    table.insert(lines, " " .. sec[1])
+    table.insert(groups, { #lines - 1, 0, #lines[#lines], "PRTitle" })
+    for _, k in ipairs(sec[2]) do
+      local key = string.format("  %12s", k[1])
+      table.insert(lines, key .. "  " .. k[2])
+      table.insert(groups, { #lines - 1, 0, #key, "PRExpert" })
+    end
+  end
+  popup("PR review keys", lines, groups)
+end
+
+-- The comment nearest the cursor's line in a file of the PR.
+local function comment_at(path, line)
+  local best, dist = nil, math.huge
+  for _, c in ipairs(comments_for(path)) do
+    local d = line < c.line and (c.line - line) or (line > c["end"] and (line - c["end"]) or 0)
+    if d < dist then best, dist = c, d end
+  end
+  return best, dist
+end
+
+local function show_reply(title, text)
+  popup(title, vim.split(text, "\n", { plain = true }))
+end
+
+-- ---- The thread panel: one comment's discussion with the expert, at the bottom of the diff or file tab ----
+
+local TH = {} -- tab handle -> { win, buf, iwin, ibuf, key }
+
+local function key_of(c) return c.path .. ":" .. c.line end
+
+local function comment_by_key(key)
+  for _, c in ipairs((P and P.data and P.data.comments) or {}) do
+    if key_of(c) == key then return c end
+  end
+end
+
+local function head_win()
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if head_path(vim.api.nvim_win_get_buf(w)) then return w end
+  end
+end
+
+local function thread_render(th)
+  if not (th and valid(th.win)) then return end
+  local c = comment_by_key(th.key)
+  if not c then
+    put(th.buf, { "This comment is gone from review.md (reworded at another line, or removed)." })
+    return
+  end
+  local k = KIND[c.kind] or KIND.note
+  local status = nonil(c.status) or "open"
+  local lines, hls = {}, {}
+  local function add(text, group, len)
+    table.insert(lines, text)
+    if group then table.insert(hls, { #lines - 1, group, len }) end
+  end
+  local head = " " .. k[1] .. " "
+  add(head .. " " .. c.path .. ":" .. c.line .. "   " .. (status == "posted" and "✓ posted" or status), k[2], #head)
+  for _, l in ipairs(vim.split(c.text, "\n", { plain = true })) do add(l) end
+  if nonil(c.url) then add("↗ " .. c.url, "PRDim") end
+  add("")
+  for _, m in ipairs(c.messages or {}) do
+    local label = m.who == "you" and "you ›" or "expert ›"
+    local body = vim.split(m.text or "", "\n", { plain = true })
+    if m.who == "you" then
+      add(label .. " " .. body[1], "PRYou", #label)
+      for i = 2, #body do add(body[i]) end
+    else
+      add(label, "PRExpert", #label)
+      for _, x in ipairs(body) do add(x) end
+    end
+    add("")
+  end
+  local job = P and P.jobs.ask
+  th.spin_row = nil
+  if job and job.comment == th.key then
+    add("you › " .. job.text, "PRYou", 5)
+    add("")
+    th.spin_row = #lines
+    add(SPIN[P.frame] .. " the expert is thinking… " .. elapsed(job.started), "PRExpert")
+  elseif #(c.messages or {}) == 0 then
+    add("Discuss this comment with the expert: is it right, how should it be worded, should it be posted?", "PRDim")
+  end
+  put(th.buf, lines)
+  for _, h in ipairs(hls) do
+    if h[3] then mark(th.buf, h[1], 0, h[3], h[2]) else
+      pcall(vim.api.nvim_buf_set_extmark, th.buf, ns, h[1], 0, { end_row = h[1] + 1, hl_group = h[2] })
+    end
+  end
+  if vim.api.nvim_get_current_win() ~= th.win then
+    pcall(vim.api.nvim_win_set_cursor, th.win, { #lines, 0 })
+    pcall(vim.api.nvim_win_call, th.win, function() vim.cmd("normal! zb") end)
+  end
+  local acts = status == "posted" and "already posted" or ("P post · x " .. (status == "dropped" and "reopen" or "drop"))
+  vim.wo[th.win].winbar = " %#PRExpert#◆ Thread%* · " .. c.path:match("[^/]+$") .. ":" .. c.line
+    .. "%=%#PRDim#]m/[m next · i reply · " .. acts .. " · q close "
+end
+
+local function thread_close()
+  local th = TH[vim.api.nvim_get_current_tabpage()]
+  if not th then return end
+  TH[vim.api.nvim_get_current_tabpage()] = nil
+  for _, w in ipairs({ th.iwin, th.win }) do if valid(w) then pcall(vim.api.nvim_win_close, w, true) end end
+  local hw = head_win()
+  if hw then vim.api.nvim_set_current_win(hw) end
+end
+
+local thread_open
+
+local function thread_send(text)
+  local th = TH[vim.api.nvim_get_current_tabpage()]
+  if not th then return end
+  local key = th.key
+  ask(text, text, function()
+    for _, t in pairs(TH) do if t.key == key then thread_render(t) end end
+  end, key)
+  thread_render(th)
+end
+
+local function thread_post()
+  local th = TH[vim.api.nvim_get_current_tabpage()]
+  local c = th and comment_by_key(th.key)
+  if not c then return end
+  if c.status == "posted" then return vim.notify("Already posted: " .. (nonil(c.url) or "")) end
+  local label = ({ bug = "Bug", risk = "Risk", question = "Question", nit = "Nit", good = "Nice" })[c.kind]
+  local body = (label and ("**" .. label .. ":** ") or "") .. c.text
+  local moved = P.status and P.status.updated and "  ⚠ the PR has new commits since the analysis: the line may have moved."
+    or ""
+  vim.ui.select({ "Post it", "Cancel" }, {
+    prompt = "Post to " .. P.data.meta.url .. " at " .. key_of(c) .. "?" .. moved .. "\n\n" .. body .. "\n",
+  }, function(choice)
+    if choice ~= "Post it" then return end
+    backend({ "post", P.dir, key_of(c) }, nil, function(res)
+      local ok, out = pcall(vim.json.decode, res.stdout or "")
+      if res.code ~= 0 or not ok then return vim.notify(err_of(res), vim.log.levels.ERROR) end
+      pcall(vim.fn.setreg, "+", out.url)
+      vim.notify("Posted (link copied): " .. out.url)
+      reload(true)
+    end)
+  end)
+end
+
+local function thread_toggle_drop()
+  local th = TH[vim.api.nvim_get_current_tabpage()]
+  local c = th and comment_by_key(th.key)
+  if not c then return end
+  if c.status == "posted" then return vim.notify("It's posted already; resolve it on the PR.") end
+  backend({ "comment-status", P.dir, key_of(c), c.status == "dropped" and "open" or "dropped" }, nil, function(res)
+    if res.code ~= 0 then return vim.notify(err_of(res), vim.log.levels.ERROR) end
+    reload(true)
+  end)
+end
+
+local function thread_keys(th)
+  local function map(buf, lhs, fn, mode)
+    vim.keymap.set(mode or "n", lhs, fn, { buffer = buf, nowait = true, silent = true })
+  end
+  local function to_code(key)
+    return function()
+      local hw = head_win()
+      if not hw then return end
+      vim.cmd("stopinsert")
+      vim.api.nvim_set_current_win(hw)
+      if key then vim.api.nvim_feedkeys(vim.keycode(key), "m", false) end
+    end
+  end
+  for _, buf in ipairs({ th.buf, th.ibuf }) do
+    map(buf, "q", thread_close)
+    map(buf, "]m", to_code("]m"))
+    map(buf, "[m", to_code("[m"))
+  end
+  map(th.buf, "P", thread_post)
+  map(th.buf, "x", thread_toggle_drop)
+  map(th.buf, "?", help)
+  for _, lhs in ipairs({ "i", "c", "a", "<CR>" }) do
+    map(th.buf, lhs, function() vim.api.nvim_set_current_win(th.iwin); vim.cmd("startinsert!") end)
+  end
+  map(th.ibuf, "<Esc>", to_code(nil), { "n", "i" })
+  map(th.ibuf, "<Tab>", function() vim.cmd("stopinsert"); vim.api.nvim_set_current_win(th.win) end, { "n", "i" })
+  map(th.buf, "<Tab>", function() vim.api.nvim_set_current_win(th.iwin); vim.cmd("startinsert!") end)
+end
+
+-- Open (or switch) the thread panel in the current tab to comment c; focus its input when asked.
+thread_open = function(c, focus)
+  local tab = vim.api.nvim_get_current_tabpage()
+  local th = TH[tab]
+  if not (th and valid(th.win) and valid(th.iwin)) then
+    local from = vim.api.nvim_get_current_win()
+    th = { key = key_of(c) }
+    th.buf = scratch("pr://thread-" .. tab, "markdown")
+    vim.cmd("botright " .. math.max(10, math.floor(vim.o.lines * 0.3)) .. "split")
+    th.win = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(th.win, th.buf)
+    win_opts(th.win, { wrap = true, fixh = true })
+    th.ibuf = vim.api.nvim_create_buf(false, true)
+    vim.bo[th.ibuf].bufhidden = "wipe"
+    vim.bo[th.ibuf].buftype = "prompt"
+    vim.fn.prompt_setprompt(th.ibuf, "reply › ")
+    vim.fn.prompt_setcallback(th.ibuf, function(text)
+      text = vim.trim(text or "")
+      if text ~= "" then thread_send(text) end
+      vim.schedule(function()
+        if vim.api.nvim_buf_is_valid(th.ibuf) and vim.api.nvim_buf_line_count(th.ibuf) > 1 then
+          vim.api.nvim_buf_set_lines(th.ibuf, 0, -2, false, {})
+        end
+      end)
+    end)
+    vim.cmd("belowright 2split")
+    th.iwin = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(th.iwin, th.ibuf)
+    win_opts(th.iwin, { wrap = true, fixh = true })
+    vim.wo[th.iwin].winbar = "%#PRDim# Enter send · Esc back to the code · Tab the thread · q close "
+    TH[tab] = th
+    thread_keys(th)
+    if valid(from) then vim.api.nvim_set_current_win(from) end
+  end
+  th.key = key_of(c)
+  thread_render(th)
+  if focus then
+    vim.api.nvim_set_current_win(th.iwin)
+    vim.cmd("startinsert!")
+  end
+end
+
+M._after_reload = function()
+  for tab, th in pairs(TH) do
+    if vim.api.nvim_tabpage_is_valid(tab) then thread_render(th) else TH[tab] = nil end
+  end
+  vim.schedule(decorate_tab)
+end
+
+M._thread_tick = function()
+  for _, th in pairs(TH) do
+    if th.spin_row and vim.api.nvim_buf_is_valid(th.buf) and P and P.jobs.ask then
+      vim.bo[th.buf].modifiable = true
+      pcall(vim.api.nvim_buf_set_lines, th.buf, th.spin_row, th.spin_row + 1, false,
+        { SPIN[P.frame] .. " the expert is thinking… " .. elapsed(P.jobs.ask.started) })
+      vim.bo[th.buf].modifiable = false
+    end
+  end
+end
+
+-- Keys in a buffer that shows a changed file on the PR's side (Diffview's right side, or an opened file).
+function M._comment_keys(buf, path, win)
+  if vim.b[buf].pr_board_keys then return end
+  vim.b[buf].pr_board_keys = true
+  local o = { buffer = buf, nowait = true, silent = true }
+  local function cur() return vim.api.nvim_win_get_cursor(0)[1] end
+  local function jump(dir)
+    local list = comments_for(path)
+    table.sort(list, function(a, b) return a.line < b.line end)
+    local line, target = cur(), nil
+    for _, c in ipairs(list) do
+      if dir > 0 and c.line > line and not target then target = c end
+      if dir < 0 and c.line < line then target = c end
+    end
+    if not target then return vim.notify(dir > 0 and "No more comments below." or "No more comments above.") end
+    vim.api.nvim_win_set_cursor(0, { target.line, 0 })
+    vim.cmd("normal! zz")
+    thread_open(target, false)
+  end
+  vim.keymap.set("n", "]m", function() jump(1) end, vim.tbl_extend("force", o, { desc = "Next review comment" }))
+  vim.keymap.set("n", "[m", function() jump(-1) end, vim.tbl_extend("force", o, { desc = "Previous review comment" }))
+  vim.keymap.set("n", "c", function()
+    local c, dist = comment_at(path, cur())
+    if not c or dist > 5 then return vim.notify("No comment here: ]m jumps to the next one, a asks about this line.") end
+    thread_open(c, true)
+  end, vim.tbl_extend("force", o, { desc = "Ask the expert about this comment" }))
+  vim.keymap.set("n", "a", function()
+    local line = cur()
+    local code = vim.trim(vim.api.nvim_buf_get_lines(buf, line - 1, line, false)[1] or "")
+    vim.ui.input({ prompt = "Ask about " .. path .. ":" .. line .. ": " }, function(q)
+      if not q or vim.trim(q) == "" then return end
+      ask(string.format("About %s:%d (`%s`): %s\nIf it deserves a review comment, add one at that line in "
+        .. "## Comments.", path, line, code, q), "About " .. path .. ":" .. line .. ": " .. q,
+        function(reply) show_reply("Expert · " .. path .. ":" .. line, reply) end)
+    end)
+  end, vim.tbl_extend("force", o, { desc = "Ask the expert about this line" }))
+  vim.keymap.set("n", "?", help, vim.tbl_extend("force", o, { desc = "PR review keys" }))
+  vim.api.nvim_create_autocmd("CursorMoved", { buffer = buf, callback = function()
+    local th = TH[vim.api.nvim_get_current_tabpage()]
+    if not th then return end
+    local c, dist = comment_at(path, cur())
+    if c and dist == 0 and key_of(c) ~= th.key then thread_open(c, false) end
+  end })
+  vim.keymap.set("n", "q", function()
+    if TH[vim.api.nvim_get_current_tabpage()] then return thread_close() end
+    if vim.t.pr_board_diff or vim.api.nvim_buf_get_name(buf):match("^diffview://") then return back_to_board() end
+    pcall(vim.cmd, "tabclose")
+    if P and alive(P) then vim.api.nvim_set_current_tabpage(P.tab) end
+  end, vim.tbl_extend("force", o, { desc = "Back to the PR board" }))
+end
+
+-- Every pane of a diff opened from the board (the file list, the base side): q back, ? keys, and the comment
+-- keys, which first move to the PR's side.
+local function back_to_board()
+  if TH[vim.api.nvim_get_current_tabpage()] then return thread_close() end
+  pcall(vim.cmd, "DiffviewClose")
+  if P and alive(P) then vim.api.nvim_set_current_tabpage(P.tab) end
+end
+
+function M._diff_tab_keys()
+  if not vim.t.pr_board_diff then return end
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local buf = vim.api.nvim_win_get_buf(w)
+    if not head_path(buf) and not vim.b[buf].pr_board_tab_keys then
+      vim.b[buf].pr_board_tab_keys = true
+      local o = { buffer = buf, nowait = true, silent = true }
+      vim.keymap.set("n", "q", back_to_board, vim.tbl_extend("force", o, { desc = "Back to the PR board" }))
+      vim.keymap.set("n", "?", help, vim.tbl_extend("force", o, { desc = "PR review keys" }))
+      for _, key in ipairs({ "]m", "[m", "c", "a" }) do
+        vim.keymap.set("n", key, function()
+          for _, w2 in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+            if head_path(vim.api.nvim_win_get_buf(w2)) then
+              vim.api.nvim_set_current_win(w2)
+              return vim.api.nvim_feedkeys(vim.keycode(key), "m", false)
+            end
+          end
+          vim.notify("Open a changed file first (Enter in the file list).")
+        end, o)
+      end
+    end
+  end
+end
+
+-- Board: pick one of the selected file's comments and ask about it.
+local function ask_file_comment()
+  local f = cur_file()
+  local list = f and comments_for(f.path) or {}
+  if #list == 0 then return vim.notify("No comments on this file.") end
+  local function go(c)
+    if not c then return end
+    with_worktree(function(wt)
+      vim.cmd("tabnew " .. vim.fn.fnameescape(wt .. "/" .. c.path))
+      vim.bo.readonly = true
+      pcall(vim.api.nvim_win_set_cursor, 0, { c.line, 0 })
+      vim.cmd("normal! zz")
+      M._comment_keys(vim.api.nvim_get_current_buf(), c.path, 0)
+      thread_open(c, true)
+    end)
+  end
+  if #list == 1 then return go(list[1]) end
+  vim.ui.select(list, { prompt = "Ask about which comment?", format_item = function(c)
+    return string.format("%d %s  %s", c.line, (KIND[c.kind] or KIND.note)[1], c.text)
+  end }, go)
 end
 
 -- ---------------------------------------------------------------------------
@@ -578,6 +1008,8 @@ local function keys()
     end)
   end)
   map({ "files" }, "<CR>", open_file)
+  map(panes, "m", ask_file_comment)
+  map(panes, "?", help)
   map({ "input" }, "<Tab>", function() cycle(1) end, { "n", "i" })
   map({ "input" }, "<S-Tab>", function() cycle(-1) end, { "n", "i" })
   map({ "input" }, "<Esc>", function()
@@ -689,6 +1121,7 @@ local function open_review(dir)
           { SPIN[p.frame] .. " the expert is looking into it… " .. elapsed(p.jobs.ask.started) })
         vim.bo[p.bufs.chat].modifiable = false
       end
+      if M._thread_tick then M._thread_tick() end
       if ticks % 4 == 0 then
         vim.wo[p.wins.chat].winbar = " %#PRExpert#◆ Expert%* · claude%=%#PRDim#"
           .. (p.jobs.ask and (SPIN[p.frame] .. " thinking") or "c message") .. " "

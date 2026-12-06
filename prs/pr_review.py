@@ -13,7 +13,14 @@ Each review lives in its own folder, $PR_REVIEWS_DIR/<owner>-<repo>-<number>/ (d
   pr_review.py data <dir>                one review, parsed (JSON)
   pr_review.py status <dir>              the PR's current head and state, from GitHub or GitLab (JSON)
   pr_review.py checkout <dir>            check the PR out in its own worktree, <clone>-reviews/pr-<n> (JSON)
-  pr_review.py ask <dir>                 one turn with the PR expert (Claude Code); message on stdin (JSON)
+  pr_review.py ask <dir> [--shown T] [--comment path:line]
+                                         one turn with the PR expert (Claude Code); message on stdin (JSON);
+                                         T is what the chat shows; --comment: the turn belongs to that comment's thread
+  pr_review.py comment-status <dir> <path:line> open|dropped   set a comment's status
+  pr_review.py post <dir> <path:line>    post the comment on that line of the PR (GitHub or GitLab) (JSON)
+
+A comment's discussion is kept in threads/<path>-<line>.md, with its status (open, dropped, posted) and,
+once posted, its link.
 """
 import glob
 import hashlib
@@ -206,6 +213,54 @@ def append_chat(d, who, text, title=""):
         f.write(f"<!-- msg: {who} · {when} -->\n**{who}** · {when}\n\n{text.strip()}\n\n")
 
 
+# ---- comment threads: threads/<path>-<line>.md ----
+
+def thread_path(d, key):
+    return os.path.join(d, "threads", re.sub(r"[^A-Za-z0-9._-]+", "-", key.replace(":", "-")).strip("-") + ".md")
+
+
+def read_thread(d, key):
+    path = thread_path(d, key)
+    if not os.path.isfile(path):
+        return {"status": "open", "url": None, "messages": []}
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    meta, body = front_matter(text)
+    marks = list(MSG_RE.finditer(body))
+    msgs = []
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(body)
+        part = re.sub(r"^\*\*(you|expert)\*\* · [^\n]*\n\n?", "", body[m.end():end].strip("\n"))
+        msgs.append({"who": m.group(1), "when": m.group(2), "text": part.strip()})
+    return {"status": meta.get("status", "open"), "url": meta.get("url") or None, "posted": meta.get("posted"),
+            "messages": msgs}
+
+
+def write_thread_meta(d, key, **changes):
+    path = thread_path(d, key)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    text = open(path, encoding="utf-8").read() if os.path.isfile(path) else ""
+    meta, body = front_matter(text)
+    meta.setdefault("comment", key)
+    meta.setdefault("status", "open")
+    meta.update({k: v for k, v in changes.items() if v is not None})
+    body = body if body.strip() else f"# Thread: {key}\n\n"
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("---\n" + "\n".join(f"{k}: {v}" for k, v in meta.items()) + "\n---\n" + body)
+
+
+def append_thread(d, key, who, text):
+    write_thread_meta(d, key)
+    when = time.strftime("%Y-%m-%d %H:%M")
+    with open(thread_path(d, key), "a", encoding="utf-8") as f:
+        f.write(f"<!-- msg: {who} · {when} -->\n**{who}** · {when}\n\n{text.strip()}\n\n")
+
+
+def find_comment(r, key):
+    path, _, line = key.rpartition(":")
+    return next((c for c in r["comments"] if c["path"] == path and str(c["line"]) == line), None)
+
+
 # ---- git ----
 
 def git(repo, *args):
@@ -269,6 +324,9 @@ def cmd_data(d):
         sha = git(wt, "rev-parse", "HEAD")[1]
         checked = {"path": wt, "sha": sha, "current": bool(r["meta"].get("head_sha")) and sha.startswith(r["meta"]["head_sha"][:7]),
                    "dirty": bool(git(wt, "status", "--porcelain", "--untracked-files=no")[1].strip())}
+    for c in r["comments"]:
+        t = read_thread(d, f"{c['path']}:{c['line']}")
+        c.update(status=t["status"], url=t["url"], messages=t["messages"])
     r.update(dir=d, local=local, worktree=checked, chat=read_chat(d),
              base_ref=f"{remote_for(local, r['meta'].get('repo', ''))}/{r['meta'].get('base', 'main')}" if local else None)
     print(json.dumps(r))
@@ -344,7 +402,7 @@ How to answer:
 
 The analysis file: when the user asks you to update the analysis or the verdict, or the PR has new commits, edit review.md with the Edit tool. Keep its format exactly (front matter; sections Summary, Goal, What changed, History, Files, Comments (optional), Risks, Questions, Verdict; file lines "- `path` · +A −D · note"; inline comments "- `path:line` · **bug|risk|question|nit|good** text", at a line of the PR's version of the file: they show inline in the user's diff, so add one there when asked to comment on code; the verdict's first line **Approve**, **Request changes** or **Comment** — reason). Update head_sha in the front matter when you analyse new commits. Say in one line what you changed.
 
-Never post anything to GitHub or GitLab (no comments, reviews, approvals or merges), and never change the code: that's the human's call. You can only read, and edit review.md."""
+Never post anything to GitHub or GitLab (no comments, reviews, approvals or merges), and never change the code: that's the human's call; they post a comment from the board once you've agreed on it. You can only read, and edit review.md."""
 
 
 def run_expert(d, r, message):
@@ -404,16 +462,82 @@ def run_expert(d, r, message):
     return data["result"].strip()
 
 
-def cmd_ask(d, message):
+def cmd_ask(d, message, shown=None, comment=None):
     if not message.strip():
         sys.exit("Nothing to ask.")
     review = os.path.join(d, "review.md")
     r = parse_review(review)
     before = os.path.getmtime(review)
-    append_chat(d, "you", message, r["title"])
-    reply = run_expert(d, r, message)
-    append_chat(d, "expert", reply, r["title"])
+    if comment:
+        c = find_comment(r, comment)
+        if not c:
+            sys.exit(f"No comment at {comment} in review.md.")
+        status = read_thread(d, comment)["status"]
+        prompt = (f"[Thread about your {c['kind']} comment at {comment}, status {status}: \"{c['text']}\"]\n"
+                  f"{message}\n\nHelp me reach a decision on this comment: keep it, reword it (edit its line in "
+                  "## Comments of review.md, keeping `path:line` and the **kind**), or drop it. If we agree on "
+                  "wording, make the edit and say so in one line. Keep replies short. It's posted to the PR only "
+                  "if I post it from the board.")
+        append_thread(d, comment, "you", shown or message)
+        reply = run_expert(d, r, prompt)
+        append_thread(d, comment, "expert", reply)
+    else:
+        append_chat(d, "you", shown or message, r["title"])
+        reply = run_expert(d, r, message)
+        append_chat(d, "expert", reply, r["title"])
     print(json.dumps({"reply": reply, "review_updated": os.path.getmtime(review) != before}))
+
+
+def post_body(c):
+    label = {"bug": "Bug", "risk": "Risk", "question": "Question", "nit": "Nit", "good": "Nice"}.get(c["kind"])
+    return (f"**{label}:** " if label else "") + c["text"]
+
+
+def cmd_post(d, key):
+    """Post one comment as a review comment on its line of the PR, at the analysed head commit."""
+    r = parse_review(os.path.join(d, "review.md"))
+    m, c = r["meta"], find_comment(r, key)
+    if not c:
+        sys.exit(f"No comment at {key} in review.md.")
+    t = read_thread(d, key)
+    if t["status"] == "posted":
+        sys.exit(f"Already posted: {t['url']}")
+    body, sha = post_body(c), m.get("head_sha", "")
+    if m.get("provider") == "gitlab":
+        res = subprocess.run(["glab", "mr", "view", str(m["number"]), "-R", m["repo"], "--output", "json"],
+                             capture_output=True, text=True)
+        if res.returncode:
+            sys.exit((res.stderr or res.stdout).strip() or "glab failed")
+        refs = json.loads(res.stdout).get("diff_refs") or {}
+        project = m["repo"].replace("/", "%2F")
+        args = ["glab", "api", "-X", "POST", f"projects/{project}/merge_requests/{m['number']}/discussions",
+                "-f", f"body={body}", "-f", "position[position_type]=text",
+                "-f", f"position[base_sha]={refs.get('base_sha', '')}", "-f", f"position[start_sha]={refs.get('start_sha', '')}",
+                "-f", f"position[head_sha]={sha or refs.get('head_sha', '')}", "-f", f"position[new_path]={c['path']}",
+                "-f", f"position[old_path]={c['path']}", "-f", f"position[new_line]={c['end']}"]
+    else:
+        args = ["gh", "api", "-X", "POST", f"repos/{m['repo']}/pulls/{m['number']}/comments",
+                "-f", f"body={body}", "-f", f"commit_id={sha}", "-f", f"path={c['path']}",
+                "-F", f"line={c['end']}", "-f", "side=RIGHT"]
+        if c["end"] != c["line"]:
+            args += ["-F", f"start_line={c['line']}", "-f", "start_side=RIGHT"]
+    res = subprocess.run(args, capture_output=True, text=True)
+    if res.returncode:
+        sys.exit("Couldn't post it: " + ((res.stderr or res.stdout).strip() or f"exit {res.returncode}"))
+    out = json.loads(res.stdout or "{}")
+    url = out.get("html_url") or (f"{m['url']}#note_{(out.get('notes') or [{}])[0].get('id')}" if out.get("notes") else m["url"])
+    write_thread_meta(d, key, status="posted", url=url, posted=time.strftime("%Y-%m-%d %H:%M"))
+    append_thread(d, key, "you", f"Posted to the PR: {url}\n\n> {body}")
+    print(json.dumps({"url": url, "body": body}))
+
+
+def cmd_comment_status(d, key, status):
+    if status not in ("open", "dropped"):
+        sys.exit("Status is open or dropped.")
+    if read_thread(d, key)["status"] == "posted":
+        sys.exit("It's already posted to the PR.")
+    write_thread_meta(d, key, status=status)
+    print(json.dumps({"status": status}))
 
 
 def main(argv):
@@ -443,7 +567,13 @@ def main(argv):
     elif cmd == "checkout" and rest:
         cmd_checkout(review_dir_arg(rest[0]))
     elif cmd == "ask" and rest:
-        cmd_ask(review_dir_arg(rest[0]), sys.stdin.read())
+        shown = rest[rest.index("--shown") + 1] if "--shown" in rest[:-1] else None
+        comment = rest[rest.index("--comment") + 1] if "--comment" in rest[:-1] else None
+        cmd_ask(review_dir_arg(rest[0]), sys.stdin.read(), shown, comment)
+    elif cmd == "post" and len(rest) > 1:
+        cmd_post(review_dir_arg(rest[0]), rest[1])
+    elif cmd == "comment-status" and len(rest) > 2:
+        cmd_comment_status(review_dir_arg(rest[0]), rest[1], rest[2])
     else:
         sys.exit(__doc__)
 
