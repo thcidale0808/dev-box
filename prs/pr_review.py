@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""Backend of the PR review board (Neovim, Space fp) and helper for the pr-review skill.
+
+Each review lives in its own folder, $PR_REVIEWS_DIR/<owner>-<repo>-<number>/ (default ~/notes/pr-reviews):
+  review.md      the analysis, written by the pr-review skill (format: skills/pr-review/SKILL.md)
+  chat.md        the conversation with the PR expert, appended as you talk
+  .session.json  the expert's Claude Code session (internal)
+
+  pr_review.py path <PR url>             the review folder for a PR (created if needed): where review.md goes
+  pr_review.py find-local <owner/repo>   a local clone of that repo, searched in $PR_CODE_DIRS (default ~/code)
+  pr_review.py check <review.md>         validate the format the board reads
+  pr_review.py list                      every review (JSON), most recent first
+  pr_review.py data <dir>                one review, parsed (JSON)
+  pr_review.py status <dir>              the PR's current head and state, from GitHub or GitLab (JSON)
+  pr_review.py checkout <dir>            check the PR out in its own worktree, <clone>-reviews/pr-<n> (JSON)
+  pr_review.py ask <dir>                 one turn with the PR expert (Claude Code); message on stdin (JSON)
+"""
+import glob
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+REVIEWS_DIR = os.path.expanduser(os.environ.get("PR_REVIEWS_DIR") or "~/notes/pr-reviews")
+CODE_DIRS = [os.path.expanduser(p) for p in (os.environ.get("PR_CODE_DIRS") or "~/code").split(":") if p]
+CLAUDE = os.environ.get("PR_EXPERT_AGENT") or "claude"
+SECTIONS = ["Summary", "Goal", "What changed", "History", "Files", "Risks", "Questions", "Verdict"]
+REQUIRED_META = ["title", "url", "provider", "repo", "number", "base", "head", "head_sha"]
+VERDICTS = ["Approve", "Request changes", "Comment"]
+FILE_RE = re.compile(r"^- `(?P<path>[^`]+)` · \+(?P<add>\d+) [−-](?P<del>\d+)(?: · (?P<note>.*))?$")
+VERDICT_RE = re.compile(r"^\*\*(Approve|Request changes|Comment)\*\*(?:\s*[—–-]\s*(.*))?$")
+MSG_RE = re.compile(r"^<!-- msg: (you|expert) · ([^>]*?) -->$", re.M)
+
+
+# ---- PR urls and folders ----
+
+def parse_url(url):
+    """{provider, host, repo, number, url} from a GitHub PR or GitLab MR url."""
+    url = url.strip().rstrip("/")
+    m = re.match(r"https?://(github\.com)/([^/]+/[^/]+)/pull/(\d+)", url)
+    if m:
+        return {"provider": "github", "host": m.group(1), "repo": m.group(2), "number": int(m.group(3)),
+                "url": f"https://{m.group(1)}/{m.group(2)}/pull/{m.group(3)}"}
+    m = re.match(r"https?://([^/]+)/(.+?)/-/merge_requests/(\d+)", url)
+    if m:
+        return {"provider": "gitlab", "host": m.group(1), "repo": m.group(2), "number": int(m.group(3)),
+                "url": f"https://{m.group(1)}/{m.group(2)}/-/merge_requests/{m.group(3)}"}
+    sys.exit(f"Not a GitHub pull request or GitLab merge request url: {url}")
+
+
+def review_dir_for(info):
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", f"{info['repo'].replace('/', '-')}-{info['number']}").strip("-").lower()
+    return os.path.join(REVIEWS_DIR, slug)
+
+
+def find_local(repo):
+    """A local clone whose remote points at <repo> (owner/name), or None."""
+    want = repo.lower().removesuffix(".git")
+    candidates = []
+    for base in CODE_DIRS:
+        for d in [base] + sorted(glob.glob(os.path.join(base, "*"))) + sorted(glob.glob(os.path.join(base, "*", "*"))):
+            if os.path.isdir(os.path.join(d, ".git")):  # a main checkout, not a worktree (.git is a file there)
+                candidates.append(d)
+    for d in candidates:
+        res = subprocess.run(["git", "-C", d, "remote", "-v"], capture_output=True, text=True)
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) > 1:
+                u = parts[1].lower().removesuffix(".git")
+                if u.endswith("/" + want) or u.endswith(":" + want):
+                    return d
+    return None
+
+
+# ---- review.md ----
+
+def front_matter(text):
+    meta, body = {}, text
+    m = re.match(r"---\n(.*?)\n---\n?", text, re.S)
+    if m:
+        body = text[m.end():]
+        for line in m.group(1).splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                meta[k.strip()] = v.strip().strip('"')
+    return meta, body
+
+
+def sections(body):
+    out, name, buf = {}, None, []
+    for line in body.splitlines():
+        m = re.match(r"^## (.+?)\s*$", line)
+        if m:
+            if name:
+                out[name] = "\n".join(buf).strip("\n")
+            name, buf = m.group(1), []
+        elif name:
+            buf.append(line)
+    if name:
+        out[name] = "\n".join(buf).strip("\n")
+    return out
+
+
+def parse_review(path):
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    meta, body = front_matter(text)
+    secs = sections(body)
+    files, problems = [], []
+    for line in (secs.get("Files") or "").splitlines():
+        if not line.strip():
+            continue
+        m = FILE_RE.match(line)
+        if m:
+            files.append({"path": m["path"], "add": int(m["add"]), "del": int(m["del"]), "note": (m["note"] or "").strip()})
+        elif line.startswith("- "):
+            problems.append(f"Files: a line isn't \"- `path` · +A −D · note\": {line[:80]}")
+    verdict = {"kind": None, "reason": "", "text": secs.get("Verdict", "")}
+    for line in verdict["text"].splitlines():
+        m = VERDICT_RE.match(line.strip())
+        if m:
+            verdict["kind"], verdict["reason"] = m.group(1), (m.group(2) or "").strip()
+            break
+    title = re.search(r"^# (.+)$", body, re.M)
+    return {"meta": meta, "title": meta.get("title") or (title.group(1) if title else os.path.basename(os.path.dirname(path))),
+            "sections": secs, "files": files, "verdict": verdict, "problems": problems}
+
+
+def check(path):
+    if not os.path.isfile(path):
+        return [f"No file at {path}"]
+    r = parse_review(path)
+    problems = list(r["problems"])
+    for k in REQUIRED_META:
+        if not r["meta"].get(k):
+            problems.append(f"front matter: `{k}` is missing")
+    if r["meta"].get("provider") not in (None, "github", "gitlab"):
+        problems.append("front matter: provider must be github or gitlab")
+    for s in SECTIONS:
+        if s not in r["sections"]:
+            problems.append(f"section `## {s}` is missing")
+    order = [s for s in r["sections"] if s in SECTIONS]
+    if order != [s for s in SECTIONS if s in order]:
+        problems.append("sections are out of order: " + ", ".join(SECTIONS))
+    if not r["files"]:
+        problems.append("## Files lists no files")
+    if not r["verdict"]["kind"]:
+        problems.append("## Verdict must start with a line **Approve**, **Request changes** or **Comment** — <reason>")
+    want = os.path.join(review_dir_for(parse_url(r["meta"]["url"])), "review.md") if r["meta"].get("url") else None
+    if want and os.path.realpath(path) != os.path.realpath(want):
+        problems.append(f"the file should be at {want} (run: pr_review.py path <url>)")
+    return problems
+
+
+# ---- chat.md ----
+
+def read_chat(d):
+    path = os.path.join(d, "chat.md")
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    marks = list(MSG_RE.finditer(text))
+    out = []
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
+        body = text[m.end():end].strip("\n")
+        body = re.sub(r"^\*\*(you|expert)\*\* · [^\n]*\n\n?", "", body)  # the visible header line
+        out.append({"who": m.group(1), "when": m.group(2), "text": body.strip()})
+    return out
+
+
+def append_chat(d, who, text, title=""):
+    path = os.path.join(d, "chat.md")
+    new = not os.path.isfile(path)
+    when = time.strftime("%Y-%m-%d %H:%M")
+    with open(path, "a", encoding="utf-8") as f:
+        if new:
+            f.write(f"# Review chat: {title}\n\n")
+        f.write(f"<!-- msg: {who} · {when} -->\n**{who}** · {when}\n\n{text.strip()}\n\n")
+
+
+# ---- git ----
+
+def git(repo, *args):
+    res = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    return res.returncode, (res.stdout + res.stderr).rstrip()
+
+
+def local_of(meta):
+    p = meta.get("local")
+    if p and os.path.isdir(os.path.expanduser(p)):
+        return os.path.expanduser(p)
+    return find_local(meta.get("repo", "")) if meta.get("repo") else None
+
+
+def worktree_of(meta, local):
+    return os.path.join(local.rstrip("/") + "-reviews", f"pr-{meta.get('number')}") if local else None
+
+
+def remote_for(local, repo):
+    want = repo.lower()
+    for line in git(local, "remote", "-v")[1].splitlines():
+        parts = line.split()
+        if len(parts) > 1 and parts[1].lower().removesuffix(".git").endswith(want):
+            return parts[0]
+    return "origin"
+
+
+def review_dir_arg(arg):
+    d = os.path.expanduser(arg)
+    if os.path.isfile(d):
+        d = os.path.dirname(d)
+    if not os.path.isfile(os.path.join(d, "review.md")):
+        sys.exit(f"No review.md in {d}.")
+    return d
+
+
+# ---- commands ----
+
+def cmd_list():
+    out = []
+    for p in glob.glob(os.path.join(REVIEWS_DIR, "*", "review.md")):
+        try:
+            r = parse_review(p)
+        except OSError:
+            continue
+        m = r["meta"]
+        out.append({"path": p, "dir": os.path.dirname(p), "title": r["title"], "url": m.get("url"), "repo": m.get("repo"),
+                    "number": m.get("number"), "author": m.get("author"), "state": m.get("state"),
+                    "verdict": r["verdict"]["kind"], "files": len(r["files"]),
+                    "mtime": max(os.path.getmtime(f) for f in glob.glob(os.path.join(os.path.dirname(p), "*.md")))})
+    out.sort(key=lambda x: -x["mtime"])
+    print(json.dumps({"dir": REVIEWS_DIR, "reviews": out}))
+
+
+def cmd_data(d):
+    r = parse_review(os.path.join(d, "review.md"))
+    local = local_of(r["meta"])
+    wt = worktree_of(r["meta"], local)
+    checked = None
+    if wt and os.path.isdir(wt):
+        sha = git(wt, "rev-parse", "HEAD")[1]
+        checked = {"path": wt, "sha": sha, "current": bool(r["meta"].get("head_sha")) and sha.startswith(r["meta"]["head_sha"][:7]),
+                   "dirty": bool(git(wt, "status", "--porcelain", "--untracked-files=no")[1].strip())}
+    r.update(dir=d, local=local, worktree=checked, chat=read_chat(d),
+             base_ref=f"{remote_for(local, r['meta'].get('repo', ''))}/{r['meta'].get('base', 'main')}" if local else None)
+    print(json.dumps(r))
+
+
+def cmd_status(d):
+    m = parse_review(os.path.join(d, "review.md"))["meta"]
+    if m.get("provider") == "gitlab":
+        res = subprocess.run(["glab", "mr", "view", str(m["number"]), "-R", m["repo"], "--output", "json"],
+                             capture_output=True, text=True)
+        if res.returncode:
+            sys.exit((res.stderr or res.stdout).strip() or "glab failed")
+        j = json.loads(res.stdout)
+        head, state = j.get("sha", ""), j.get("state", "")
+    else:
+        res = subprocess.run(["gh", "pr", "view", m["url"], "--json", "headRefOid,state,isDraft"], capture_output=True, text=True)
+        if res.returncode:
+            sys.exit((res.stderr or res.stdout).strip() or "gh failed")
+        j = json.loads(res.stdout)
+        head, state = j.get("headRefOid", ""), j.get("state", "")
+    known = m.get("head_sha", "")
+    print(json.dumps({"head": head, "state": state.lower(), "analysed": known,
+                      "updated": bool(head and known and not head.startswith(known[:7]) and not known.startswith(head[:7]))}))
+
+
+def cmd_checkout(d):
+    """Fetch the PR's head and check it out (detached) in <clone>-reviews/pr-<n>. Never touches the main checkout."""
+    m = parse_review(os.path.join(d, "review.md"))["meta"]
+    local = local_of(m)
+    if not local:
+        sys.exit(f"No local clone of {m.get('repo')} in {', '.join(CODE_DIRS)}. Clone it there (or set `local:` "
+                 "in review.md), then try again.")
+    remote = remote_for(local, m["repo"])
+    ref = f"merge-requests/{m['number']}/head" if m.get("provider") == "gitlab" else f"pull/{m['number']}/head"
+    code, out = git(local, "fetch", "--quiet", remote, ref)
+    if code:
+        sys.exit(f"Couldn't fetch {ref} from {remote}: {out}")
+    sha = git(local, "rev-parse", "FETCH_HEAD")[1]
+    git(local, "fetch", "--quiet", remote, m.get("base", "main"))  # so the diff base is current
+    wt = worktree_of(m, local)
+    if os.path.isdir(wt):
+        if git(wt, "status", "--porcelain", "--untracked-files=no")[1].strip():
+            sys.exit(f"The review worktree {wt} has local changes; not updating it.")
+        code, out = git(wt, "checkout", "--quiet", "--detach", sha)
+    else:
+        os.makedirs(os.path.dirname(wt), exist_ok=True)
+        code, out = git(local, "worktree", "add", "--quiet", "--detach", wt, sha)
+    if code:
+        sys.exit(f"Couldn't check out the PR in {wt}: {out}")
+    print(json.dumps({"worktree": wt, "sha": sha, "base_ref": f"{remote}/{m.get('base', 'main')}",
+                      "current": sha.startswith(m.get("head_sha", "")[:7]) if m.get("head_sha") else False}))
+
+
+def expert_role(d, r, local, wt):
+    m = r["meta"]
+    where = (f"The PR is checked out (detached at its head) in {wt}, your working directory; the repo's main clone is "
+             f"{local}." if wt else (f"The repo's local clone is {local} (not on the PR's branch: read the PR's code "
+                                     "with gh/glab or `git show`)." if local else "There's no local clone: read the PR "
+                                     "with gh/glab."))
+    cli = (f"glab mr view {m.get('number')} -R {m.get('repo')}" if m.get("provider") == "gitlab"
+           else f"gh pr view {m.get('url')}")
+    return f"""You are the expert reviewer for one pull request, talking with the human who is reviewing it in a Neovim board. Your job is to give them as much context as they need with as little effort as possible.
+
+The PR: {m.get('title')} ({m.get('url')}), {m.get('repo')}, base {m.get('base')} ← head {m.get('head')}.
+The analysis is {os.path.join(d, 'review.md')}: read it first. {where}
+Read the PR with `{cli}` (add --comments for the discussion), its diff with `gh pr diff` / `glab mr diff`, and the code with Read, Grep and git (`git -C <dir> log/show/diff/blame`).
+
+How to answer:
+- Short and specific: point at `path:line`, quote the few lines that matter, and say what they mean for the review. No generic advice.
+- Separate facts (what the code does) from judgement (whether that's a problem), and say how sure you are.
+- When asked about history, find the earlier commits and PRs that touched the same code and say why they matter.
+- You can't run the PR's code or tests (it may come from someone else's fork): reason from the code, and say what a test run would settle.
+
+The analysis file: when the user asks you to update the analysis or the verdict, or the PR has new commits, edit review.md with the Edit tool. Keep its format exactly (front matter; sections Summary, Goal, What changed, History, Files, Risks, Questions, Verdict; file lines "- `path` · +A −D · note"; the verdict's first line **Approve**, **Request changes** or **Comment** — reason). Update head_sha in the front matter when you analyse new commits. Say in one line what you changed.
+
+Never post anything to GitHub or GitLab (no comments, reviews, approvals or merges), and never change the code: that's the human's call. You can only read, and edit review.md."""
+
+
+def run_expert(d, r, message):
+    local = local_of(r["meta"])
+    wt = worktree_of(r["meta"], local)
+    wt = wt if wt and os.path.isdir(wt) else None
+    role = expert_role(d, r, local, wt)
+    state_path = os.path.join(d, ".session.json")
+    try:
+        with open(state_path, encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+    role_hash = hashlib.sha1(role.encode()).hexdigest()[:12]
+    session = state.get("session")
+    prompt = message
+    if session and state.get("role") != role_hash:  # a resumed session keeps its first system prompt
+        prompt = f"[Your instructions changed; from now on they are:]\n{role}\n\n[The user's message:]\n{message}"
+    review = os.path.join(d, "review.md")
+    allowed = ["Read", "Grep", "Glob", f"Edit(/{os.path.realpath(review)})", f"Edit(/{os.path.abspath(review)})",
+               "Bash(git log*)", "Bash(git show*)", "Bash(git diff*)", "Bash(git blame*)", "Bash(git status*)",
+               "Bash(git rev-parse*)", "Bash(git merge-base*)", "Bash(git branch --list*)", "Bash(git ls-files*)",
+               "Bash(git -C * log*)", "Bash(git -C * show*)", "Bash(git -C * diff*)", "Bash(git -C * blame*)",
+               "Bash(git -C * status*)", "Bash(git -C * rev-parse*)", "Bash(git -C * merge-base*)", "Bash(git -C * ls-files*)",
+               "Bash(gh pr view*)", "Bash(gh pr diff*)", "Bash(gh pr checks*)", "Bash(gh pr list*)", "Bash(gh issue view*)",
+               "Bash(glab mr view*)", "Bash(glab mr diff*)", "Bash(glab mr list*)", "Bash(glab issue view*)",
+               "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(grep *)", "Bash(rg *)", "Bash(wc *)", "Bash(ls*)",
+               "Bash(find *)", "Bash(sed -n *)", "Bash(awk *)"]
+    dirs = [x for x in {d, local, wt} if x]
+    cmd = [CLAUDE, "-p", "--output-format", "json", "--permission-mode", "dontAsk",
+           "--tools", "Read,Grep,Glob,Edit,Bash", "--allowedTools", ",".join(allowed),
+           "--append-system-prompt", role]
+    if session:
+        cmd += ["--resume", session]
+    cmd += ["--add-dir", *dirs]
+    try:
+        res = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=wt or local or d, timeout=900)
+    except FileNotFoundError:
+        sys.exit(f"{CLAUDE} (Claude Code) isn't installed, or not on PATH.")
+    except subprocess.TimeoutExpired:
+        sys.exit("The expert took longer than 15 minutes; try again.")
+    try:
+        data = json.loads(res.stdout)
+    except ValueError:
+        err = [ln for ln in res.stderr.splitlines() if ln.strip()]
+        sys.exit("The expert failed: " + (" ".join(err[-3:]) or f"exit {res.returncode}"))
+    if data.get("is_error") or not data.get("result"):
+        if session and "session" in str(data.get("result", "")).lower():
+            state.pop("session", None)
+            with open(state_path, "w", encoding="utf-8") as f:
+                json.dump(state, f)
+            return run_expert(d, r, message)  # the old session is gone: start a new one
+        sys.exit("The expert failed: " + str(data.get("result") or data.get("subtype") or "no reply"))
+    state.update(session=data.get("session_id") or session, role=role_hash)
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    return data["result"].strip()
+
+
+def cmd_ask(d, message):
+    if not message.strip():
+        sys.exit("Nothing to ask.")
+    review = os.path.join(d, "review.md")
+    r = parse_review(review)
+    before = os.path.getmtime(review)
+    append_chat(d, "you", message, r["title"])
+    reply = run_expert(d, r, message)
+    append_chat(d, "expert", reply, r["title"])
+    print(json.dumps({"reply": reply, "review_updated": os.path.getmtime(review) != before}))
+
+
+def main(argv):
+    cmd, rest = (argv[0] if argv else ""), argv[1:]
+    if cmd == "path" and rest:
+        info = parse_url(rest[0])
+        d = review_dir_for(info)
+        os.makedirs(d, exist_ok=True)
+        print(os.path.join(d, "review.md"))
+    elif cmd == "find-local" and rest:
+        p = find_local(rest[0])
+        if not p:
+            sys.exit(f"No local clone of {rest[0]} in {', '.join(CODE_DIRS)}.")
+        print(p)
+    elif cmd == "check" and rest:
+        problems = check(os.path.expanduser(rest[0]))
+        if problems:
+            print("\n".join("✗ " + p for p in problems))
+            sys.exit(1)
+        print("✓ no problems")
+    elif cmd == "list":
+        cmd_list()
+    elif cmd == "data" and rest:
+        cmd_data(review_dir_arg(rest[0]))
+    elif cmd == "status" and rest:
+        cmd_status(review_dir_arg(rest[0]))
+    elif cmd == "checkout" and rest:
+        cmd_checkout(review_dir_arg(rest[0]))
+    elif cmd == "ask" and rest:
+        cmd_ask(review_dir_arg(rest[0]), sys.stdin.read())
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

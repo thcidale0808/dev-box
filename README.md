@@ -1,6 +1,6 @@
 # dev-box
 
-My macOS dev setup: Neovim, lazygit with a code-review workflow for AI agents, a ticket viewer for `docs/PLAN.md`, and the terminal tools around them.
+My macOS dev setup: Neovim, lazygit with a code-review workflow for AI agents, an agentic ticket board, an agentic PR review board, and the terminal tools around them.
 
 ## Install on a new Mac
 
@@ -38,12 +38,14 @@ Running it again is safe. Use `./install.sh --no-brew` to skip Homebrew.
 | `herdr/config.toml` | `~/.config/herdr/config.toml` | herdr settings |
 | `notes/keys.md` | `~/notes/keys.md` | Keys cheat sheet |
 | `skills/ticket-plan/` | `~/.claude/skills/ticket-plan`, `~/.codex/skills/ticket-plan` | Skill for Claude Code and Codex: writes a plan of tickets to `~/notes/plans/` in the format the ticket board reads |
+| `prs/` | `~/.config/prs` | `pr_review.py`: the PR review board's backend (review folders, checkout into a review worktree, the expert chat) and the skill's helper |
+| `skills/pr-review/` | `~/.claude/skills/pr-review`, `~/.codex/skills/pr-review` | Skill for Claude Code and Codex: analyses a GitHub PR or GitLab MR from its URL and writes `~/notes/pr-reviews/<owner>-<repo>-<n>/review.md` for the PR review board |
 
 Everything except the lazygit config is a symlink into this repo. Editing either side changes the same file: commit here to keep it.
 
 **lazygit is the exception.** Its config can't use `~` or `$HOME` in its menu conditions, so the repo holds a template with `@HOME@`. Edit `lazygit/config.yml` here, then run `./install.sh --no-brew` to write it.
 
-Plans (`~/notes/plans/`), review logs (`~/notes/reviews/<repo>/`) and ticket analyses and chats (`~/notes/tickets/<plan>/`) aren't part of this repo.
+Plans (`~/notes/plans/`), PR reviews (`~/notes/pr-reviews/`), review logs (`~/notes/reviews/<repo>/`) and ticket analyses and chats (`~/notes/tickets/<plan>/`) aren't part of this repo.
 
 ## Ticket board
 
@@ -54,3 +56,17 @@ Plans (`~/notes/plans/`), review logs (`~/notes/reviews/<repo>/`) and ticket ana
 5. Learn from it. The Coordinator writes each done ticket's key learnings (`K`) and runs retros with the agents (`R`), saved as Markdown next to the briefings. They feed back through search: each briefing request carries the best-matching excerpts from every plan's learnings and retros, and both agents can call the `search_learnings` tool (SQLite FTS5; the index is a cache in `~/.cache/notes-search/`, rebuilt from the files as they change).
 
 To put a plan that lives in a repo on the board, link it in: `ln -s ~/code/<repo>/docs/PLAN.md ~/notes/plans/<repo>.md`.
+
+## PR review board
+
+1. Give Claude Code or Codex a PR or MR URL: "review https://github.com/acme/api/pull/482". The `pr-review` skill reads the PR with `gh` or `glab`: description, diff, commits, discussion, checks, linked issues and the earlier changes to the same code. It writes a concise analysis to `~/notes/pr-reviews/<owner>-<repo>-<n>/review.md` and checks the format.
+2. In Neovim, `Space fp` lists the reviews; pick one. With none it says so and stops.
+3. The board shows:
+   - the changed files in reading order, each with a note;
+   - the analysis: summary, goal, what changed, history, risks, questions for the author;
+   - the verdict;
+   - a chat with an expert (Claude Code) that has read the analysis and can read the PR and the code.
+4. `Enter` on a file opens it, and `D` diffs the PR against its base. Both first check the PR out (or `g` does it) into its own worktree, `<clone>-reviews/pr-<n>`, detached at the PR's head, so your own checkout is never touched.
+5. `u` checks for new commits on the PR, updates the worktree, and has the expert update the analysis. `V` asks it to reassess the verdict.
+
+Everything a review produces stays in its folder: `review.md` and `chat.md` (plus `.session.json`, the expert's session). The expert only reads, and edits `review.md`. It never runs the PR's code and never posts to GitHub or GitLab.

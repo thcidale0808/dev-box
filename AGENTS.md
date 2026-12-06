@@ -79,6 +79,11 @@ nvim --headless "+lua print(vim.inspect({pcall(vim.treesitter.language.add, 'pyt
 ls -la ~/.claude/skills/ticket-plan ~/.codex/skills/ticket-plan ~/notes/plans
 python3 ~/.config/tickets/board.py plans                       # JSON list of plans (an empty list is fine)
 
+# PR review board: the skill is linked for both agents, and the backend runs
+ls -la ~/.claude/skills/pr-review ~/.codex/skills/pr-review ~/notes/pr-reviews
+python3 ~/.config/prs/pr_review.py list                        # JSON list of reviews (an empty list is fine)
+nvim --headless "+lua require('pr_board'); print('pr board ok')" +qa 2>&1   # expect "pr board ok"
+
 # Past-learnings search: registered in both agents, and the server answers
 claude mcp get notes-search | grep -i status                   # expect "✔ Connected"
 codex mcp get notes-search | grep approval_mode               # expect "default_tools_approval_mode: approve"

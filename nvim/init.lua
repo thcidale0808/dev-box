@@ -215,6 +215,8 @@ require("lazy").setup({
       -- Tickets from docs/PLAN.md (lua/tickets.lua)
       vim.keymap.set("n", "<leader>ft", function() require("ticket_board").open() end, { desc = "Ticket board" })
       vim.keymap.set("n", "<leader>fT", function() require("tickets").graph() end, { desc = "Ticket dependency graph" })
+      -- PR reviews from ~/notes/pr-reviews (lua/pr_board.lua, written by the pr-review skill)
+      vim.keymap.set("n", "<leader>fp", function() require("pr_board").open() end, { desc = "PR review board" })
     end,
   },
 
