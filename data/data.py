@@ -28,7 +28,7 @@ would read more than DATA_MAX_READ_ROWS rows (EXPLAIN ESTIMATE) needs --force, w
   data.py new "<title>" --question Q [--connection C] [--database D] [--json]   a new investigation
   data.py list                                 every investigation (JSON), most recent first
   data.py data <dir>                           one investigation, parsed (JSON)
-  data.py schema <dir> [--refresh]             the database's tables and columns (markdown, cached in _knowledge/)
+  data.py schema <dir> [--refresh] [--json]    the database's tables and columns (markdown, or JSON; cached in _knowledge/)
   data.py query <dir> --purpose P [--name N] [--by you] [--force]   run a read-only query (SQL on stdin), save it (JSON)
   data.py run <dir> <Q3> [--force]             run a saved query again (after editing its .sql) (JSON)
   data.py edit <dir> <Q3> [--force]            replace the query's SQL (on stdin) and run it in place (JSON)
@@ -464,13 +464,15 @@ def lit(v):
     return "'" + str(v).replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
-def cmd_schema(d, refresh):
+def cmd_schema(d, refresh, as_json=False):
     r = parse(os.path.join(d, "investigation.md"))
     conn = connection(r["meta"].get("connection"))
     db = r["meta"].get("database") or conn["database"] or "default"
     path = knowledge_path(r["meta"])[:-3] + ".schema.md"
-    if os.path.isfile(path) and not refresh and time.time() - os.path.getmtime(path) < 86400:
-        print(open(path, encoding="utf-8").read())
+    jpath = path[:-3] + ".json"
+    fresh = os.path.isfile(path) and os.path.isfile(jpath) and time.time() - os.path.getmtime(path) < 86400
+    if fresh and not refresh:
+        print(open(jpath if as_json else path, encoding="utf-8").read())
         return
     ok, tables = ch(conn, f"SELECT name, engine, total_rows, total_bytes, sorting_key, partition_key, comment "
                           f"FROM system.tables WHERE database = {lit(db)} AND NOT is_temporary ORDER BY name", db)
@@ -493,10 +495,16 @@ def cmd_schema(d, refresh):
             out.append(comment)
         out += [f"- `{n}` {ty}" + (f" — {cm}" if cm else "") for n, ty, cm in by.get(name, [])]
         out.append("")
+    tables_json = [{"name": name, "engine": engine, "rows": int(rows) if rows not in (None, "") else None,
+                    "bytes": int(size) if size not in (None, "") else None, "sorting_key": sk, "comment": comment,
+                    "columns": [{"name": n, "type": ty, "comment": cm} for n, ty, cm in by.get(name, [])]}
+                   for name, engine, rows, size, sk, pk, comment in tables["data"]]
     os.makedirs(KNOWLEDGE, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(out))
-    print("\n".join(out))
+    with open(jpath, "w", encoding="utf-8") as f:
+        json.dump({"database": db, "tables": tables_json}, f)
+    print(json.dumps({"database": db, "tables": tables_json}) if as_json else "\n".join(out))
 
 
 # ---- charts ----
@@ -820,7 +828,7 @@ def main(argv):
         print("\n".join("✗ " + p for p in problems) if problems else "✓ no problems")
         sys.exit(1 if problems else 0)
     elif cmd == "schema" and rest:
-        cmd_schema(inv_dir(rest[0]), "--refresh" in rest)
+        cmd_schema(inv_dir(rest[0]), "--refresh" in rest, "--json" in rest)
     elif cmd == "query" and rest:
         purpose, name, by = opt(rest, "--purpose", "query"), opt(rest, "--name"), opt(rest, "--by")
         execute(inv_dir(rest[0]), sys.stdin.read(), purpose, name, "--force" in rest, by=by)

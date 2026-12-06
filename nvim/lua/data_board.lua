@@ -639,11 +639,135 @@ local function edit_query()
 end
 
 -- Write a query yourself: an SQL buffer; :w runs it (read-only, with the board's guards) and saves it as the next Q.
+-- ---- Table/column browser and completion for the SQL editor ----
+
+local SCHEMA = {} -- dir -> { database, tables = { { name, rows, columns = { { name, type, comment } } } } }
+
+local function schema_json(dir, cb)
+  if SCHEMA[dir] then return cb(SCHEMA[dir]) end
+  backend({ "schema", dir, "--json" }, nil, function(res)
+    local ok, s = pcall(vim.json.decode, res.stdout or "")
+    if res.code == 0 and ok then SCHEMA[dir] = s end
+    cb(SCHEMA[dir])
+  end)
+end
+
+-- A completion source (nvim-cmp) of the database's tables and columns, for the SQL editor's buffer.
+local cmp_registered = false
+local function attach_completion(buf, dir)
+  local ok, cmp = pcall(require, "cmp")
+  if not ok then return end
+  if not cmp_registered then
+    local src = {}
+    src.new = function() return setmetatable({}, { __index = src }) end
+    src.get_keyword_pattern = function() return [[\k\+]] end
+    src.complete = function(_, params, callback)
+      local d = vim.b[params.context.bufnr].data_board_dir
+      local sc = d and SCHEMA[d]
+      if not sc then return callback({ items = {}, isIncomplete = false }) end
+      local kinds = require("cmp").lsp.CompletionItemKind
+      local items = {}
+      for _, t in ipairs(sc.tables or {}) do
+        table.insert(items, { label = t.name, kind = kinds.Class, detail = string.format("table · %s rows",
+          t.rows and fmt_num(t.rows) or "?") })
+        for _, c in ipairs(t.columns or {}) do
+          table.insert(items, { label = c.name, kind = kinds.Field, detail = t.name .. " · " .. c.type,
+            documentation = (c.comment ~= "" and c.comment) or nil })
+        end
+      end
+      callback({ items = items, isIncomplete = false })
+    end
+    cmp.register_source("data_schema", src.new())
+    cmp_registered = true
+  end
+  vim.b[buf].data_board_dir = dir
+  vim.api.nvim_buf_call(buf, function()
+    cmp.setup.buffer({ sources = { { name = "data_schema" }, { name = "buffer" } } })
+  end)
+end
+
+-- The browser: tables (expand for their columns) beside the SQL; Enter on a column inserts it at the cursor.
+local function open_browser(sql_win, dir)
+  local bbuf = scratch("data://tables")
+  vim.cmd("topleft 38vsplit")
+  local bwin = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(bwin, bbuf)
+  win_opts(bwin, { cursorline = true, wrap = false, fixw = true })
+  local open, rows = {}, {}
+  local function render(sc)
+    local lines, hls = {}, {}
+    rows = {}
+    if not sc then
+      put(bbuf, { " loading the schema…" })
+      return
+    end
+    for _, t in ipairs(sc.tables or {}) do
+      local count = t.rows and fmt_num(t.rows) or ""
+      table.insert(lines, string.format(" %s %s", open[t.name] and "▾" or "▸", t.name))
+      rows[#lines] = { table = t.name }
+      table.insert(hls, { #lines - 1, "DBTitle", count })
+      if open[t.name] then
+        for _, c in ipairs(t.columns or {}) do
+          table.insert(lines, "    " .. c.name)
+          rows[#lines] = { table = t.name, column = c.name, type = c.type }
+          table.insert(hls, { #lines - 1, nil, c.type:gsub("LowCardinality%((.*)%)", "LC %1") })
+        end
+      end
+    end
+    put(bbuf, lines)
+    for _, h in ipairs(hls) do
+      if h[2] then mark(bbuf, h[1], 1, #lines[h[1] + 1], h[2]) end
+      pcall(vim.api.nvim_buf_set_extmark, bbuf, ns, h[1], 0, { virt_text_pos = "right_align",
+        virt_text = { { h[3] .. " ", "DBFaint" } } })
+    end
+    vim.wo[bwin].winbar = " %#DBTitle#Tables%* · " .. (sc.database or "") .. "%=%#DBDim#Enter insert · Tab SQL "
+  end
+  local function insert(text)
+    if not valid(sql_win) then return end
+    vim.api.nvim_set_current_win(sql_win)
+    local row, col = unpack(vim.api.nvim_win_get_cursor(sql_win))
+    local line = vim.api.nvim_get_current_line()
+    local before = line:sub(1, col + 1)
+    local sep = (before ~= "" and not before:match("[%s,(%.]$")) and ", " or ""
+    vim.api.nvim_buf_set_text(0, row - 1, col + 1, row - 1, col + 1, { sep .. text })
+    vim.api.nvim_win_set_cursor(sql_win, { row, col + 1 + #sep + #text - 1 })
+  end
+  local function on_enter()
+    local r = rows[vim.api.nvim_win_get_cursor(bwin)[1]]
+    if not r then return end
+    if r.column then return insert(r.column) end
+    open[r.table] = not open[r.table]
+    render(SCHEMA[dir])
+  end
+  local o = { buffer = bbuf, nowait = true, silent = true }
+  vim.keymap.set("n", "<CR>", on_enter, o)
+  vim.keymap.set("n", "l", on_enter, o)
+  vim.keymap.set("n", "o", on_enter, o)
+  vim.keymap.set("n", "h", function() -- collapse the table under the cursor
+    local r = rows[vim.api.nvim_win_get_cursor(bwin)[1]]
+    if r then open[r.table] = false; render(SCHEMA[dir]) end
+  end, o)
+  vim.keymap.set("n", "i", function() -- insert the name under the cursor (table or column)
+    local r = rows[vim.api.nvim_win_get_cursor(bwin)[1]]
+    if r then insert(r.column or r.table) end
+  end, o)
+  vim.keymap.set("n", "<Tab>", function() if valid(sql_win) then vim.api.nvim_set_current_win(sql_win) end end, o)
+  render(nil)
+  schema_json(dir, function(sc)
+    if not vim.api.nvim_buf_is_valid(bbuf) then return end
+    if sc and #(sc.tables or {}) == 1 then open[sc.tables[1].name] = true end
+    render(sc)
+  end)
+  vim.api.nvim_set_current_win(sql_win)
+  return bwin, bbuf
+end
+
 -- The SQL editor: for a new query (purpose asked first), or an existing one (edit = the query): :w runs it.
 local function sql_editor(purpose, prefill, edit)
   local d = D
   do
     vim.cmd("tabnew")
+    local etab = vim.api.nvim_get_current_tabpage()
     local buf = vim.api.nvim_get_current_buf()
     vim.bo[buf].buftype = "acwrite"
     vim.bo[buf].bufhidden = "wipe"
@@ -654,7 +778,7 @@ local function sql_editor(purpose, prefill, edit)
     local head = { "-- " .. (edit and (edit.id .. " · ") or "") .. purpose,
       edit and "-- :w saves and reruns it in place (read-only) · q closes without changes"
         or "-- :w runs it (read-only) and adds it to the board · q closes without running",
-      "-- tables: " .. (#tables > 0 and table.concat(tables, ", ") or "see the Schema pane"), "" }
+      "-- tables and columns: the browser on the left (Tab), and completion as you type", "" }
     local nhead = #head
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.list_extend(vim.list_extend({}, head),
       prefill or { "SELECT ", "FROM ", "LIMIT 100" }))
@@ -662,6 +786,10 @@ local function sql_editor(purpose, prefill, edit)
     pcall(vim.api.nvim_win_set_cursor, 0, { nhead + 1, 7 })
     local function back()
       if vim.api.nvim_buf_is_valid(buf) then vim.api.nvim_buf_delete(buf, { force = true }) end
+      if vim.api.nvim_tabpage_is_valid(etab) then -- the browser is still there: close the editor's tab
+        vim.api.nvim_set_current_tabpage(etab)
+        pcall(vim.cmd, "tabclose")
+      end
       if alive(d) then vim.api.nvim_set_current_tabpage(d.tab) end
     end
     local function run(force)
@@ -697,6 +825,13 @@ local function sql_editor(purpose, prefill, edit)
     end
     vim.api.nvim_create_autocmd("BufWriteCmd", { buffer = buf, callback = function() run(false) end })
     vim.keymap.set("n", "q", back, { buffer = buf, nowait = true })
+    -- the table/column browser beside the SQL, and completion of their names
+    local sql_win = vim.api.nvim_get_current_win()
+    local bwin, bbuf = open_browser(sql_win, d.dir)
+    vim.keymap.set("n", "<Tab>", function() if valid(bwin) then vim.api.nvim_set_current_win(bwin) end end,
+      { buffer = buf, nowait = true })
+    vim.keymap.set("n", "q", back, { buffer = bbuf, nowait = true })
+    schema_json(d.dir, function() if vim.api.nvim_buf_is_valid(buf) then attach_completion(buf, d.dir) end end)
     if not edit then vim.cmd("startinsert!") end
   end
 end

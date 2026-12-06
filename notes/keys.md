@@ -88,6 +88,8 @@ Pick an investigation from `~/notes/data/`, start one with your question, or add
 | `n` / `N` | Write a query yourself / start from the selected one: `:w` runs it (read-only) and adds it as the next `Q`, marked ◆ (`q` closes without running) |
 | `e` / `R` | Edit the query (`:w` saves and reruns it in place; you're told which findings cite it) / run it again (also approves a held-back big scan) |
 | `S` | Show all of the query's SQL |
+
+In the query editor (`n`, `N`, `e`): a table browser on the left: `Enter` / `l` expands a table into its columns (with types), `Enter` on a column inserts it at the cursor, `i` inserts a table's name, `h` collapses, `Tab` switches between the browser and the SQL. Table and column names also complete as you type. `:w` runs, `q` closes.
 | `v` / `C` | Chart in the browser / next text chart (auto, bars, lines, none) |
 | `s` / `K` / `E` | Refresh the schema / the database's knowledge file / edit investigation.md |
 | `x` | Export as a notebook (opens it; `Space ri` starts the kernel) |
