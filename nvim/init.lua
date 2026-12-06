@@ -217,6 +217,8 @@ require("lazy").setup({
       vim.keymap.set("n", "<leader>fT", function() require("tickets").graph() end, { desc = "Ticket dependency graph" })
       -- PR reviews from ~/notes/pr-reviews (lua/pr_board.lua, written by the pr-review skill)
       vim.keymap.set("n", "<leader>fp", function() require("pr_board").open() end, { desc = "PR review board" })
+      -- research an idea into a plan, from ~/notes/research (lua/research_board.lua, the research skill)
+      vim.keymap.set("n", "<leader>fr", function() require("research_board").open() end, { desc = "Research board" })
     end,
   },
 

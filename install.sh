@@ -46,6 +46,7 @@ link nvim            "$HOME/.config/nvim"
 link lazygit-review  "$HOME/.config/lazygit-review"
 link tickets         "$HOME/.config/tickets"
 link prs             "$HOME/.config/prs"
+link research        "$HOME/.config/research"
 link delta           "$HOME/.config/delta"
 link bat             "$HOME/.config/bat"
 link herdr/config.toml "$HOME/.config/herdr/config.toml"   # the folder also holds herdr's sessions
@@ -54,6 +55,8 @@ link skills/ticket-plan "$HOME/.claude/skills/ticket-plan"   # the plan-writing 
 link skills/ticket-plan "$HOME/.codex/skills/ticket-plan"    # and for Codex
 link skills/pr-review   "$HOME/.claude/skills/pr-review"     # the PR analysis skill, for Claude Code
 link skills/pr-review   "$HOME/.codex/skills/pr-review"      # and for Codex
+link skills/research    "$HOME/.claude/skills/research"      # the research and grilling skill, for Claude Code
+link skills/research    "$HOME/.codex/skills/research"       # and for Codex
 
 say "Writing lazygit config (with your home folder filled in)"
 mkdir -p "$LAZYGIT_DIR"
@@ -75,7 +78,7 @@ else
   echo "    already there"
 fi
 
-mkdir -p "$HOME/notes/reviews" "$HOME/notes/plans" "$HOME/notes/pr-reviews"
+mkdir -p "$HOME/notes/reviews" "$HOME/notes/plans" "$HOME/notes/pr-reviews" "$HOME/notes/research"
 
 say "Past-learnings search (MCP server notes-search) for Claude Code and Codex"
 SEARCH=(python3 "$HOME/.config/tickets/notes_search.py" serve)

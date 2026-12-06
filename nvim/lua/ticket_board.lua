@@ -1311,4 +1311,15 @@ open_plan = function(plan)
   end))
 end
 
+-- Open the board on one plan (e.g. one the research board just signed off).
+function M.open_plan(path)
+  set_hl()
+  if B and alive(B) then
+    if B.plan == path then return vim.api.nvim_set_current_tabpage(B.tab) end
+    vim.api.nvim_set_current_tabpage(B.tab)
+    close()
+  end
+  open_plan(path)
+end
+
 return M

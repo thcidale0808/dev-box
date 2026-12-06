@@ -79,6 +79,11 @@ nvim --headless "+lua print(vim.inspect({pcall(vim.treesitter.language.add, 'pyt
 ls -la ~/.claude/skills/ticket-plan ~/.codex/skills/ticket-plan ~/notes/plans
 python3 ~/.config/tickets/board.py plans                       # JSON list of plans (an empty list is fine)
 
+# Research board: the skill is linked for both agents, and the backend runs
+ls -la ~/.claude/skills/research ~/.codex/skills/research ~/notes/research
+python3 ~/.config/research/research.py list                     # JSON list of research (an empty list is fine)
+nvim --headless "+lua require('research_board'); print('research board ok')" +qa 2>&1   # expect "research board ok"
+
 # PR review board: the skill is linked for both agents, and the backend runs
 ls -la ~/.claude/skills/pr-review ~/.codex/skills/pr-review ~/notes/pr-reviews
 python3 ~/.config/prs/pr_review.py list                        # JSON list of reviews (an empty list is fine)

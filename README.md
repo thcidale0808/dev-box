@@ -1,6 +1,6 @@
 # dev-box
 
-My macOS dev setup: Neovim, lazygit with a code-review workflow for AI agents, an agentic ticket board, an agentic PR review board, and the terminal tools around them.
+My macOS dev setup: Neovim, lazygit with a code-review workflow for AI agents, an agentic research board that turns ideas into plans, an agentic ticket board, an agentic PR review board, and the terminal tools around them.
 
 ## Install on a new Mac
 
@@ -39,13 +39,15 @@ Running it again is safe. Use `./install.sh --no-brew` to skip Homebrew.
 | `notes/keys.md` | `~/notes/keys.md` | Keys cheat sheet |
 | `skills/ticket-plan/` | `~/.claude/skills/ticket-plan`, `~/.codex/skills/ticket-plan` | Skill for Claude Code and Codex: writes a plan of tickets to `~/notes/plans/` in the format the ticket board reads |
 | `prs/` | `~/.config/prs` | `pr_review.py`: the PR review board's backend (review folders, checkout into a review worktree, the expert chat) and the skill's helper |
+| `research/` | `~/.config/research` | `research.py`: the research board's backend (research folders, the researcher chat, signing off into a plan) and the skill's helper |
+| `skills/research/` | `~/.claude/skills/research`, `~/.codex/skills/research` | Skill for Claude Code and Codex: researches an idea online and in your code and notes, grills you one question at a time, and drafts the tickets in `~/notes/research/<slug>/research.md` |
 | `skills/pr-review/` | `~/.claude/skills/pr-review`, `~/.codex/skills/pr-review` | Skill for Claude Code and Codex: analyses a GitHub PR or GitLab MR from its URL and writes `~/notes/pr-reviews/<owner>-<repo>-<n>/review.md` for the PR review board |
 
 Everything except the lazygit config is a symlink into this repo. Editing either side changes the same file: commit here to keep it.
 
 **lazygit is the exception.** Its config can't use `~` or `$HOME` in its menu conditions, so the repo holds a template with `@HOME@`. Edit `lazygit/config.yml` here, then run `./install.sh --no-brew` to write it.
 
-Plans (`~/notes/plans/`), PR reviews (`~/notes/pr-reviews/`), review logs (`~/notes/reviews/<repo>/`) and ticket analyses and chats (`~/notes/tickets/<plan>/`) aren't part of this repo.
+Plans (`~/notes/plans/`), research (`~/notes/research/`), PR reviews (`~/notes/pr-reviews/`), review logs (`~/notes/reviews/<repo>/`) and ticket analyses and chats (`~/notes/tickets/<plan>/`) aren't part of this repo.
 
 ## Ticket board
 
@@ -57,6 +59,18 @@ Plans (`~/notes/plans/`), PR reviews (`~/notes/pr-reviews/`), review logs (`~/no
 5. Learn from it. The Coordinator writes each done ticket's key learnings (`K`) and runs retros with the agents (`R`), saved as Markdown next to the briefings. They feed back through search: each briefing request carries the best-matching excerpts from every plan's learnings and retros, and both agents can call the `search_learnings` tool (SQLite FTS5; the index is a cache in `~/.cache/notes-search/`, rebuilt from the files as they change).
 
 To put a plan that lives in a repo on the board, link it in: `ln -s ~/code/<repo>/docs/PLAN.md ~/notes/plans/<repo>.md`.
+
+## Research board
+
+From an idea to a plan the ticket board can run.
+
+1. In Neovim, `Space fr` lists your research; pick one or `＋ New research…` (title and the idea in a sentence or two). You can also start from Claude Code or Codex: "research <idea>" (the `research` skill).
+2. The researcher (Claude Code) reads up on it: the web (prior art, libraries, docs, pitfalls), your code in `~/code`, your plans and earlier research, past learnings and retros (`search_learnings`), and your GitHub. It writes a first draft and maps the open decisions as a design tree.
+3. It grills you **one question at a time**, each with its recommended answer: `y` accepts it, `c` answers in your own words, `a` asks about whatever is under the cursor. Each answer becomes a decision and updates the problem, solution and tasks.
+4. The board shows each part of `research.md` in its own pane: problem and goal, solution, sources (online and internal; `Enter` opens one), the tasks and the selected task's details, the current question with what's next and what's decided, and the chat. A pane the researcher just changed is marked `● updated`; `z` zooms a pane.
+5. `S` signs off: the tasks become a plan in `~/notes/plans/<slug>.md` in the ticket board's format (Goal; Context from the problem, solution and decisions; the tickets), checked by the ticket board, which it can open straight away (`T`).
+
+Everything stays in `~/notes/research/<slug>/`: `research.md`, `chat.md` and the researcher's longer `notes/`. The researcher only writes there. It never changes code, never posts anything, and never signs off for you. A long research run carries on if you close the board.
 
 ## PR review board
 

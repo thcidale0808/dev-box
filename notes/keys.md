@@ -57,6 +57,25 @@ Chats and analyses are kept in `~/notes/tickets/<plan>/`, and each briefing in `
 | `C` | Hand the Coordinator over to a fresh session: the old one writes a handoff note, and the new one catches up from it, the plan and the old conversation (all kept in `~/notes/tickets/<plan>/`) |
 | `q` | Close |
 
+## Research board (`Space fr`)
+
+First pick a research from `~/notes/research/`, or `＋ New research…`. Top: the title and the stages (research › grilling › drafting › ready › signed off). Left: problem and goal, solution, sources. Middle: the tasks and the selected task. Right: the question being asked (with what's next and what's decided), and the chat with the researcher.
+
+| Keys | Action |
+|---|---|
+| `y` | Yes: accept the recommended answer to the current question |
+| `c` | Message the researcher (`Enter` sends, `Esc` back) |
+| `a` | Ask about what's under the cursor: a task, source, question, decision or solution line |
+| `R` | Research something further |
+| `D` | Draft (or redo) the tasks now |
+| `S` | Sign off: write the plan to `~/notes/plans/` |
+| `T` | Open the signed-off plan on the ticket board |
+| `Enter` | Open a source (browser, or the file at its line) / go to a task's details |
+| `z` | Zoom the current pane (`z` / `q` back) |
+| `1`–`7` / `Tab` | Jump to a pane / next pane |
+| `e` / `N` | Edit `research.md` / browse the researcher's notes |
+| `r` / `p` / `?` / `q` | Reload / switch research / keys / close |
+
 ## PR review board (`Space fp`)
 
 First pick a review: the folders in `~/notes/pr-reviews/`, written by the `pr-review` skill (give Claude Code or Codex a PR URL and ask for a review). No reviews means no board.
