@@ -16,11 +16,12 @@ Each review lives in its own folder, $PR_REVIEWS_DIR/<owner>-<repo>-<number>/ (d
   pr_review.py ask <dir> [--shown T] [--comment path:line]
                                          one turn with the PR expert (Claude Code); message on stdin (JSON);
                                          T is what the chat shows; --comment: the turn belongs to that comment's thread
-  pr_review.py comment-status <dir> <path:line> open|dropped   set a comment's status
-  pr_review.py post <dir> <path:line>    post the comment on that line of the PR (GitHub or GitLab) (JSON)
+  pr_review.py comment-status <dir> <path:line> open|post|dropped   set a comment's status (post: marked to post)
+  pr_review.py post <dir>                post every comment marked to post, as one review on the PR (GitHub;
+                                         one discussion each on GitLab); the review message on stdin (JSON)
 
-A comment's discussion is kept in threads/<path>-<line>.md, with its status (open, dropped, posted) and,
-once posted, its link.
+A comment's discussion is kept in threads/<path>-<line>.md, with its status (open, post, dropped, posted)
+and, once posted, its link.
 """
 import glob
 import hashlib
@@ -402,7 +403,7 @@ How to answer:
 
 The analysis file: when the user asks you to update the analysis or the verdict, or the PR has new commits, edit review.md with the Edit tool. Keep its format exactly (front matter; sections Summary, Goal, What changed, History, Files, Comments (optional), Risks, Questions, Verdict; file lines "- `path` · +A −D · note"; inline comments "- `path:line` · **bug|risk|question|nit|good** text", at a line of the PR's version of the file: they show inline in the user's diff, so add one there when asked to comment on code; the verdict's first line **Approve**, **Request changes** or **Comment** — reason). Update head_sha in the front matter when you analyse new commits. Say in one line what you changed.
 
-Never post anything to GitHub or GitLab (no comments, reviews, approvals or merges), and never change the code: that's the human's call; they post a comment from the board once you've agreed on it. You can only read, and edit review.md."""
+Never post anything to GitHub or GitLab (no comments, reviews, approvals or merges), and never change the code: that's the human's call; they mark comments and post them from the board once you've agreed on them. You can only read, and edit review.md."""
 
 
 def run_expert(d, r, message):
@@ -477,7 +478,7 @@ def cmd_ask(d, message, shown=None, comment=None):
                   f"{message}\n\nHelp me reach a decision on this comment: keep it, reword it (edit its line in "
                   "## Comments of review.md, keeping `path:line` and the **kind**), or drop it. If we agree on "
                   "wording, make the edit and say so in one line. Keep replies short. It's posted to the PR only "
-                  "if I post it from the board.")
+                  "if I mark it and post from the board.")
         append_thread(d, comment, "you", shown or message)
         reply = run_expert(d, r, prompt)
         append_thread(d, comment, "expert", reply)
@@ -493,16 +494,16 @@ def post_body(c):
     return (f"**{label}:** " if label else "") + c["text"]
 
 
-def cmd_post(d, key):
-    """Post one comment as a review comment on its line of the PR, at the analysed head commit."""
+def cmd_post(d, message):
+    """Post every comment marked to post, at the analysed head commit: one review on GitHub (one notification),
+    one discussion per comment on GitLab."""
     r = parse_review(os.path.join(d, "review.md"))
-    m, c = r["meta"], find_comment(r, key)
-    if not c:
-        sys.exit(f"No comment at {key} in review.md.")
-    t = read_thread(d, key)
-    if t["status"] == "posted":
-        sys.exit(f"Already posted: {t['url']}")
-    body, sha = post_body(c), m.get("head_sha", "")
+    m = r["meta"]
+    marked = [c for c in r["comments"] if read_thread(d, f"{c['path']}:{c['line']}")["status"] == "post"]
+    if not marked:
+        sys.exit("No comments are marked to post.")
+    sha = m.get("head_sha", "")
+    posted = []
     if m.get("provider") == "gitlab":
         res = subprocess.run(["glab", "mr", "view", str(m["number"]), "-R", m["repo"], "--output", "json"],
                              capture_output=True, text=True)
@@ -510,30 +511,50 @@ def cmd_post(d, key):
             sys.exit((res.stderr or res.stdout).strip() or "glab failed")
         refs = json.loads(res.stdout).get("diff_refs") or {}
         project = m["repo"].replace("/", "%2F")
-        args = ["glab", "api", "-X", "POST", f"projects/{project}/merge_requests/{m['number']}/discussions",
-                "-f", f"body={body}", "-f", "position[position_type]=text",
-                "-f", f"position[base_sha]={refs.get('base_sha', '')}", "-f", f"position[start_sha]={refs.get('start_sha', '')}",
-                "-f", f"position[head_sha]={sha or refs.get('head_sha', '')}", "-f", f"position[new_path]={c['path']}",
-                "-f", f"position[old_path]={c['path']}", "-f", f"position[new_line]={c['end']}"]
+        for c in marked:
+            args = ["glab", "api", "-X", "POST", f"projects/{project}/merge_requests/{m['number']}/discussions",
+                    "-f", f"body={post_body(c)}", "-f", "position[position_type]=text",
+                    "-f", f"position[base_sha]={refs.get('base_sha', '')}",
+                    "-f", f"position[start_sha]={refs.get('start_sha', '')}",
+                    "-f", f"position[head_sha]={sha or refs.get('head_sha', '')}", "-f", f"position[new_path]={c['path']}",
+                    "-f", f"position[old_path]={c['path']}", "-f", f"position[new_line]={c['end']}"]
+            res = subprocess.run(args, capture_output=True, text=True)
+            if res.returncode:
+                sys.exit(f"Posted {len(posted)} of {len(marked)}; {c['path']}:{c['line']} failed: "
+                         + ((res.stderr or res.stdout).strip() or f"exit {res.returncode}"))
+            out = json.loads(res.stdout or "{}")
+            note = (out.get("notes") or [{}])[0].get("id")
+            posted.append((c, f"{m['url']}#note_{note}" if note else m["url"]))
+        if message.strip():
+            subprocess.run(["glab", "mr", "note", str(m["number"]), "-R", m["repo"], "-m", message.strip()],
+                           capture_output=True, text=True)
+        review_url = m["url"]
     else:
-        args = ["gh", "api", "-X", "POST", f"repos/{m['repo']}/pulls/{m['number']}/comments",
-                "-f", f"body={body}", "-f", f"commit_id={sha}", "-f", f"path={c['path']}",
-                "-F", f"line={c['end']}", "-f", "side=RIGHT"]
-        if c["end"] != c["line"]:
-            args += ["-F", f"start_line={c['line']}", "-f", "start_side=RIGHT"]
-    res = subprocess.run(args, capture_output=True, text=True)
-    if res.returncode:
-        sys.exit("Couldn't post it: " + ((res.stderr or res.stdout).strip() or f"exit {res.returncode}"))
-    out = json.loads(res.stdout or "{}")
-    url = out.get("html_url") or (f"{m['url']}#note_{(out.get('notes') or [{}])[0].get('id')}" if out.get("notes") else m["url"])
-    write_thread_meta(d, key, status="posted", url=url, posted=time.strftime("%Y-%m-%d %H:%M"))
-    append_thread(d, key, "you", f"Posted to the PR: {url}\n\n> {body}")
-    print(json.dumps({"url": url, "body": body}))
+        comments = []
+        for c in marked:
+            x = {"path": c["path"], "line": c["end"], "side": "RIGHT", "body": post_body(c)}
+            if c["end"] != c["line"]:
+                x.update(start_line=c["line"], start_side="RIGHT")
+            comments.append(x)
+        payload = {"commit_id": sha, "event": "COMMENT", "comments": comments,
+                   "body": message.strip() or f"{len(comments)} comment{'s' if len(comments) > 1 else ''} inline."}
+        res = subprocess.run(["gh", "api", "-X", "POST", f"repos/{m['repo']}/pulls/{m['number']}/reviews",
+                              "--input", "-"], input=json.dumps(payload), capture_output=True, text=True)
+        if res.returncode:
+            sys.exit("Couldn't post the review: " + ((res.stderr or res.stdout).strip() or f"exit {res.returncode}"))
+        review_url = json.loads(res.stdout or "{}").get("html_url") or m["url"]
+        posted = [(c, review_url) for c in marked]
+    now_ = time.strftime("%Y-%m-%d %H:%M")
+    for c, url in posted:
+        key = f"{c['path']}:{c['line']}"
+        write_thread_meta(d, key, status="posted", url=url, posted=now_)
+        append_thread(d, key, "you", f"Posted to the PR: {url}\n\n> {post_body(c)}")
+    print(json.dumps({"url": review_url, "posted": len(posted)}))
 
 
 def cmd_comment_status(d, key, status):
-    if status not in ("open", "dropped"):
-        sys.exit("Status is open or dropped.")
+    if status not in ("open", "post", "dropped"):
+        sys.exit("Status is open, post or dropped.")
     if read_thread(d, key)["status"] == "posted":
         sys.exit("It's already posted to the PR.")
     write_thread_meta(d, key, status=status)
@@ -570,8 +591,8 @@ def main(argv):
         shown = rest[rest.index("--shown") + 1] if "--shown" in rest[:-1] else None
         comment = rest[rest.index("--comment") + 1] if "--comment" in rest[:-1] else None
         cmd_ask(review_dir_arg(rest[0]), sys.stdin.read(), shown, comment)
-    elif cmd == "post" and len(rest) > 1:
-        cmd_post(review_dir_arg(rest[0]), rest[1])
+    elif cmd == "post" and rest:
+        cmd_post(review_dir_arg(rest[0]), "" if sys.stdin.isatty() else sys.stdin.read())
     elif cmd == "comment-status" and len(rest) > 2:
         cmd_comment_status(review_dir_arg(rest[0]), rest[1], rest[2])
     else:

@@ -94,6 +94,7 @@ The PR is checked out in its own worktree, `<clone>-reviews/pr-<n>`, detached at
 | `u` | New commits on the PR? Update the worktree and have the expert update the analysis |
 | `V` | Ask the expert to reassess the verdict |
 | `m` | Open one of the selected file's comments, with its thread |
+| `S` | Comments to post: mark them, then post the marked ones as one review |
 | `?` | All the keys |
 | `o` / `e` / `L` | Open the PR in the browser / edit `review.md` / lazygit in the review worktree |
 | `Tab` / `Shift-Tab` | Next / previous pane |
@@ -108,7 +109,9 @@ In the diff (`D`) and in opened files (`Enter`):
 | `a` | Ask the expert about the line at the cursor; it adds a comment there if it deserves one |
 | `q` | Close the thread, then back to the board (closes the diff) |
 
-In a comment's thread (bottom panel): `i` or `Enter` reply (`Enter` sends, `Esc` back to the code, `Tab` between thread and input) · `P` post the comment to the PR on its line (asks first; the link is copied) · `x` drop / reopen it · `q` close. The expert can reword the comment as you agree; each thread is kept in `threads/<file>-<line>.md` in the review's folder, with its status (open, dropped, posted) and link.
+In a comment's thread (bottom panel): `i` or `Enter` reply (`Enter` sends, `Esc` back to the code, `Tab` between thread and input) · `x` drop / reopen it · `S` comments to post · `q` close.
+
+Posting (`S` anywhere): a list of every comment with its status: `[x]` marked to post, `[ ]` not marked, `[-]` dropped, `[✓]` posted. `Space` marks / unmarks, `a` all, `n` none; the full text of the comment under the cursor shows below. `Enter` on the `[ Post N marked comments ]` button (or `P`) asks for an optional review message, confirms, and posts them as one review on the PR (one notification for the author); the link is copied. Marks are saved, so you can mark as you go. The expert can reword the comment as you agree; each thread is kept in `threads/<file>-<line>.md` in the review's folder, with its status (open, dropped, posted) and link.
 | `?` / `g?` | These keys / Diffview's own keys |
 
 ## Neovim: Python formatting (ruff)

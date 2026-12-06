@@ -170,7 +170,8 @@ local function comment_lines(c, width)
   local k = KIND[c.kind] or KIND.note
   local status = nonil(c.status) or "open"
   local where = c["end"] ~= c.line and string.format(" (lines %d-%d)", c.line, c["end"]) or ""
-  local tag = status == "posted" and "  ✓ posted" or (status == "dropped" and "  ✗ dropped" or "")
+  local tag = status == "posted" and "  ✓ posted" or (status == "dropped" and "  ✗ dropped"
+    or (status == "post" and "  ● to post" or ""))
   local n = #(c.messages or {})
   if n > 0 then tag = tag .. "  · " .. n .. " in thread" end
   local text_hl = status == "dropped" and "PRInlineDropped" or "PRInline"
@@ -573,6 +574,7 @@ local HELP = {
     { "Enter", "open the file under the cursor, at its first comment" },
     { "D", "diff of the whole PR, at that file (comments inline)" },
     { "m", "open one of this file's comments and its thread" },
+    { "S", "comments to post: mark them (Space), then post the marked ones as one review" },
     { "c", "message the expert" },
     { "g", "check the PR out / update its worktree" },
     { "u", "new commits? update the worktree and the analysis" },
@@ -584,13 +586,14 @@ local HELP = {
   { "In the diff (D) and opened files (Enter)", {
     { "]m / [m", "next / previous comment (the thread follows)" },
     { "c", "discuss the comment at the cursor (opens its thread)" },
+    { "S", "comments to post: mark them, then post the marked ones" },
     { "a", "ask the expert about this line (and add a comment if needed)" },
     { "q", "close the thread, then back to the board" },
   } },
   { "In a comment's thread", {
     { "i / Enter", "reply (Enter sends, Esc back to the code)" },
-    { "P", "post the comment to the PR, on its line (asks first)" },
     { "x", "drop the comment / reopen it" },
+    { "S", "comments to post: mark them, then post the marked ones" },
     { "]m / [m", "next / previous comment" },
     { "q", "close the thread" },
     { "?", "these keys" },
@@ -661,7 +664,8 @@ local function thread_render(th)
     if group then table.insert(hls, { #lines - 1, group, len }) end
   end
   local head = " " .. k[1] .. " "
-  add(head .. " " .. c.path .. ":" .. c.line .. "   " .. (status == "posted" and "✓ posted" or status), k[2], #head)
+  local shown = ({ posted = "✓ posted", post = "● marked to post", dropped = "✗ dropped", open = "not marked" })[status] or status
+  add(head .. " " .. c.path .. ":" .. c.line .. "   " .. shown, k[2], #head)
   for _, l in ipairs(vim.split(c.text, "\n", { plain = true })) do add(l) end
   if nonil(c.url) then add("↗ " .. c.url, "PRDim") end
   add("")
@@ -697,9 +701,9 @@ local function thread_render(th)
     pcall(vim.api.nvim_win_set_cursor, th.win, { #lines, 0 })
     pcall(vim.api.nvim_win_call, th.win, function() vim.cmd("normal! zb") end)
   end
-  local acts = status == "posted" and "already posted" or ("P post · x " .. (status == "dropped" and "reopen" or "drop"))
+  local acts = status == "posted" and "posted" or ("x " .. (status == "dropped" and "reopen" or "drop"))
   vim.wo[th.win].winbar = " %#PRExpert#◆ Thread%* · " .. c.path:match("[^/]+$") .. ":" .. c.line
-    .. "%=%#PRDim#]m/[m next · i reply · " .. acts .. " · q close "
+    .. "%=%#PRDim#]m/[m next · i reply · " .. acts .. " · S comments to post · q close "
 end
 
 local function thread_close()
@@ -721,29 +725,6 @@ local function thread_send(text)
     for _, t in pairs(TH) do if t.key == key then thread_render(t) end end
   end, key)
   thread_render(th)
-end
-
-local function thread_post()
-  local th = TH[vim.api.nvim_get_current_tabpage()]
-  local c = th and comment_by_key(th.key)
-  if not c then return end
-  if c.status == "posted" then return vim.notify("Already posted: " .. (nonil(c.url) or "")) end
-  local label = ({ bug = "Bug", risk = "Risk", question = "Question", nit = "Nit", good = "Nice" })[c.kind]
-  local body = (label and ("**" .. label .. ":** ") or "") .. c.text
-  local moved = P.status and P.status.updated and "  ⚠ the PR has new commits since the analysis: the line may have moved."
-    or ""
-  vim.ui.select({ "Post it", "Cancel" }, {
-    prompt = "Post to " .. P.data.meta.url .. " at " .. key_of(c) .. "?" .. moved .. "\n\n" .. body .. "\n",
-  }, function(choice)
-    if choice ~= "Post it" then return end
-    backend({ "post", P.dir, key_of(c) }, nil, function(res)
-      local ok, out = pcall(vim.json.decode, res.stdout or "")
-      if res.code ~= 0 or not ok then return vim.notify(err_of(res), vim.log.levels.ERROR) end
-      pcall(vim.fn.setreg, "+", out.url)
-      vim.notify("Posted (link copied): " .. out.url)
-      reload(true)
-    end)
-  end)
 end
 
 local function thread_toggle_drop()
@@ -775,7 +756,9 @@ local function thread_keys(th)
     map(buf, "]m", to_code("]m"))
     map(buf, "[m", to_code("[m"))
   end
-  map(th.buf, "P", thread_post)
+  for _, buf in ipairs({ th.buf, th.ibuf }) do
+    map(buf, "S", function() M._post_list() end)
+  end
   map(th.buf, "x", thread_toggle_drop)
   map(th.buf, "?", help)
   for _, lhs in ipairs({ "i", "c", "a", "<CR>" }) do
@@ -808,6 +791,12 @@ thread_open = function(c, focus)
       vim.schedule(function()
         if vim.api.nvim_buf_is_valid(th.ibuf) and vim.api.nvim_buf_line_count(th.ibuf) > 1 then
           vim.api.nvim_buf_set_lines(th.ibuf, 0, -2, false, {})
+        end
+        -- back to normal mode, on the conversation: read and scroll while the expert thinks; i replies again
+        vim.cmd("stopinsert")
+        if valid(th.win) then
+          vim.api.nvim_set_current_win(th.win)
+          pcall(vim.api.nvim_win_set_cursor, th.win, { vim.api.nvim_buf_line_count(th.buf), 0 })
         end
       end)
     end)
@@ -844,6 +833,142 @@ M._thread_tick = function()
       vim.bo[th.buf].modifiable = false
     end
   end
+end
+
+-- ---- Comments to post: mark them in a list, then post the marked ones as one review ----
+
+local MARK = { post = "[x]", open = "[ ]", dropped = "[-]", posted = "[✓]" }
+
+function M._post_list()
+  if not (P and alive(P)) then return end
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "wipe"
+  local width = math.min(130, vim.o.columns - 6)
+  local height = math.min(vim.o.lines - 6, 30)
+  local win = vim.api.nvim_open_win(buf, true, { relative = "editor", width = width, height = height,
+    row = math.floor((vim.o.lines - height) / 2) - 1, col = math.floor((vim.o.columns - width) / 2),
+    border = "rounded", title = " Comments to post · PR #" .. (P.data.meta.number or "?") .. " ", title_pos = "center",
+    footer = " Space mark · a all · n none · Enter on the button (or P) posts · q close ", footer_pos = "center" })
+  vim.wo[win].cursorline, vim.wo[win].wrap = true, false
+  local rows, button_row = {}, nil
+  local busy = false
+
+  local function list() return P.data.comments or {} end
+  local function marked()
+    return vim.tbl_filter(function(c) return c.status == "post" end, list())
+  end
+
+  local function render()
+    if not vim.api.nvim_win_is_valid(win) then return end
+    local lines, hls = {}, {}
+    rows = {}
+    for _, c in ipairs(list()) do
+      local k = KIND[c.kind] or KIND.note
+      local st = nonil(c.status) or "open"
+      local loc = c.path:match("[^/]+$") .. ":" .. c.line
+      local prefix = string.format(" %s %-9s %-22s ", MARK[st] or "[ ]", k[1], loc)
+      local room = width - vim.fn.strdisplaywidth(prefix) - 2
+      local text = c.text:gsub("\n", " ")
+      if vim.fn.strdisplaywidth(text) > room then text = vim.fn.strcharpart(text, 0, room - 1) .. "…" end
+      table.insert(lines, prefix .. text)
+      rows[#lines] = c
+      table.insert(hls, { #lines - 1, 1, 4, st == "post" and "PRKGood" or (st == "posted" and "PRAdd" or "PRDim") })
+      table.insert(hls, { #lines - 1, 5, 5 + #k[1], st == "dropped" and "PRKNit" or k[2] })
+      if st == "dropped" or st == "posted" then table.insert(hls, { #lines - 1, 15, #lines[#lines], "PRDim" }) end
+    end
+    if #lines == 0 then table.insert(lines, " No comments in this review: ask the expert to add some.") end
+    table.insert(lines, "")
+    local n = #marked()
+    local label = busy and "   ⠿ posting…" or (n > 0 and string.format("   [ Post %d marked comment%s as one review ]", n,
+      n > 1 and "s" or "") or "   [ Mark comments with Space to post them ]")
+    table.insert(lines, label)
+    button_row = #lines
+    table.insert(hls, { #lines - 1, 0, #label, n > 0 and "PRApprove" or "PRDim" })
+    -- the full text of the comment under the cursor
+    local cur = vim.api.nvim_win_get_cursor(win)[1]
+    local c = rows[cur]
+    if c then
+      table.insert(lines, "")
+      table.insert(lines, " " .. c.path .. ":" .. c.line .. (nonil(c.url) and ("  ↗ " .. c.url) or ""))
+      table.insert(hls, { #lines - 1, 0, #lines[#lines], "PRDim" })
+      for _, l in ipairs(wrap(c.text, width - 4)) do table.insert(lines, " " .. l) end
+    end
+    vim.bo[buf].modifiable = true
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    vim.bo[buf].modifiable = false
+    vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+    for _, h in ipairs(hls) do mark(buf, h[1], h[2], h[3], h[4]) end
+  end
+
+  local function set_status(c, status, cb)
+    backend({ "comment-status", P.dir, key_of(c), status }, nil, function(res)
+      if res.code ~= 0 then vim.notify(err_of(res), vim.log.levels.ERROR) else c.status = status end
+      if cb then cb() else render() end
+    end)
+  end
+
+  local function toggle()
+    local c = rows[vim.api.nvim_win_get_cursor(win)[1]]
+    if not c then return end
+    if c.status == "posted" then return vim.notify("Already posted: " .. (nonil(c.url) or "")) end
+    set_status(c, c.status == "post" and "open" or "post", function()
+      render()
+      local r = vim.api.nvim_win_get_cursor(win)[1]
+      if rows[r + 1] then vim.api.nvim_win_set_cursor(win, { r + 1, 0 }) end
+    end)
+  end
+
+  local function all(status)
+    local todo = vim.tbl_filter(function(c) return c.status ~= "posted" and c.status ~= status
+      and (status ~= "post" or c.status ~= "dropped") end, list())
+    local left = #todo
+    if left == 0 then return end
+    for _, c in ipairs(todo) do set_status(c, status, function() left = left - 1; if left == 0 then render() end end) end
+  end
+
+  local function post()
+    local n = #marked()
+    if n == 0 or busy then return end
+    vim.ui.input({ prompt = "Review message (optional, Enter for none): " }, function(msg)
+      if msg == nil then return end
+      local moved = P.status and P.status.updated and " The PR has new commits since the analysis: lines may have moved." or ""
+      vim.ui.select({ "Post them", "Cancel" }, {
+        prompt = string.format("Post %d comment%s to %s as one review?%s", n, n > 1 and "s" or "", P.data.meta.url, moved),
+      }, function(choice)
+        if choice ~= "Post them" then return end
+        busy = true
+        render()
+        backend({ "post", P.dir }, msg, function(res)
+          busy = false
+          local ok, out = pcall(vim.json.decode, res.stdout or "")
+          if res.code ~= 0 or not ok then
+            vim.notify(err_of(res), vim.log.levels.ERROR)
+          else
+            pcall(vim.fn.setreg, "+", out.url)
+            vim.notify(string.format("Posted %d comment%s (link copied): %s", out.posted, out.posted > 1 and "s" or "", out.url))
+          end
+          reload(true, render)
+        end)
+      end)
+    end)
+  end
+
+  local function map(lhs, fn) vim.keymap.set("n", lhs, fn, { buffer = buf, nowait = true, silent = true }) end
+  map("<Space>", toggle)
+  map("x", toggle)
+  map("a", function() all("post") end)
+  map("n", function() all("open") end)
+  map("P", post)
+  map("<CR>", function()
+    local r = vim.api.nvim_win_get_cursor(win)[1]
+    if r == button_row then return post() end
+    toggle()
+  end)
+  for _, lhs in ipairs({ "q", "<Esc>" }) do map(lhs, function() pcall(vim.api.nvim_win_close, win, true) end) end
+  vim.api.nvim_create_autocmd("CursorMoved", { buffer = buf, callback = render })
+  render()
+  -- start on the first comment that isn't posted
+  for r, c in pairs(rows) do if c.status ~= "posted" then pcall(vim.api.nvim_win_set_cursor, win, { r, 0 }); break end end
 end
 
 -- Keys in a buffer that shows a changed file on the PR's side (Diffview's right side, or an opened file).
@@ -883,6 +1008,7 @@ function M._comment_keys(buf, path, win)
     end)
   end, vim.tbl_extend("force", o, { desc = "Ask the expert about this line" }))
   vim.keymap.set("n", "?", help, vim.tbl_extend("force", o, { desc = "PR review keys" }))
+  vim.keymap.set("n", "S", function() M._post_list() end, vim.tbl_extend("force", o, { desc = "Comments to post" }))
   vim.api.nvim_create_autocmd("CursorMoved", { buffer = buf, callback = function()
     local th = TH[vim.api.nvim_get_current_tabpage()]
     if not th then return end
@@ -891,7 +1017,7 @@ function M._comment_keys(buf, path, win)
   end })
   vim.keymap.set("n", "q", function()
     if TH[vim.api.nvim_get_current_tabpage()] then return thread_close() end
-    if vim.t.pr_board_diff or vim.api.nvim_buf_get_name(buf):match("^diffview://") then return back_to_board() end
+    if vim.t.pr_board_diff or vim.api.nvim_buf_get_name(buf):match("^diffview://") then return M._back_to_board() end
     pcall(vim.cmd, "tabclose")
     if P and alive(P) then vim.api.nvim_set_current_tabpage(P.tab) end
   end, vim.tbl_extend("force", o, { desc = "Back to the PR board" }))
@@ -899,7 +1025,7 @@ end
 
 -- Every pane of a diff opened from the board (the file list, the base side): q back, ? keys, and the comment
 -- keys, which first move to the PR's side.
-local function back_to_board()
+function M._back_to_board()
   if TH[vim.api.nvim_get_current_tabpage()] then return thread_close() end
   pcall(vim.cmd, "DiffviewClose")
   if P and alive(P) then vim.api.nvim_set_current_tabpage(P.tab) end
@@ -912,8 +1038,9 @@ function M._diff_tab_keys()
     if not head_path(buf) and not vim.b[buf].pr_board_tab_keys then
       vim.b[buf].pr_board_tab_keys = true
       local o = { buffer = buf, nowait = true, silent = true }
-      vim.keymap.set("n", "q", back_to_board, vim.tbl_extend("force", o, { desc = "Back to the PR board" }))
+      vim.keymap.set("n", "q", function() M._back_to_board() end, vim.tbl_extend("force", o, { desc = "Back to the PR board" }))
       vim.keymap.set("n", "?", help, vim.tbl_extend("force", o, { desc = "PR review keys" }))
+      vim.keymap.set("n", "S", function() M._post_list() end, o)
       for _, key in ipairs({ "]m", "[m", "c", "a" }) do
         vim.keymap.set("n", key, function()
           for _, w2 in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
@@ -1009,6 +1136,7 @@ local function keys()
   end)
   map({ "files" }, "<CR>", open_file)
   map(panes, "m", ask_file_comment)
+  map(panes, "S", function() M._post_list() end)
   map(panes, "?", help)
   map({ "input" }, "<Tab>", function() cycle(1) end, { "n", "i" })
   map({ "input" }, "<S-Tab>", function() cycle(-1) end, { "n", "i" })
