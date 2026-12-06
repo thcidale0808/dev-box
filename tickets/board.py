@@ -4,6 +4,8 @@
 Plans live outside the repos, in ~/notes/plans/ (or $TICKET_PLANS_DIR): one Markdown file per plan,
 <name>.md, in the format the `ticket-plan` skill writes. A plan may name the code it's about with
 `repo:` in its front matter; then Codex reads that code, and git branches `t<n>/...` add live state.
+`merge: pr` in the front matter makes every ticket go into main through a pull request (GitHub, or a
+GitLab merge request), merged with `prmerge`; `merge_method:` merge (default), squash or rebase.
 
   board.py plans                                  the plans found (JSON)
   board.py check --plan P                         problems in a plan (exit 1 if any)
@@ -20,6 +22,8 @@ Plans live outside the repos, in ~/notes/plans/ (or $TICKET_PLANS_DIR): one Mark
   board.py mergecheck <ID> --plan P               can the ticket's branch fast-forward into main? (JSON)
   board.py merge <ID> --plan P                    fast-forward main to it and mark the ticket done
   board.py pr <ID> --plan P                       push the ticket's branch and open a pull request (body on stdin)
+  board.py prcheck <ID> --plan P                  can the ticket's pull request be merged? (JSON)
+  board.py prmerge <ID> --plan P                  merge the ticket's pull request on GitHub/GitLab, update main
   board.py cleanup <ID> --plan P                  after a merge: close the agent's tab, remove the worktree and branch
   board.py agents --plan P                        the task agent of each ticket, and the Coordinator chat (JSON)
   board.py approve <ID> --plan P [--decision APPROVE|DENY]   resolve the agent's approval prompt
@@ -285,7 +289,9 @@ def plan_info(path):
         repo = None
     return {"path": path, "name": plan_name(path), "repo": repo, "text": text,
             "title": meta.get("title") or (heading.group(1).strip() if heading else plan_name(path)),
-            "cwd": repo or os.path.dirname(os.path.realpath(path))}
+            "cwd": repo or os.path.dirname(os.path.realpath(path)),
+            "merge": "pr" if (meta.get("merge") or "").strip().lower() in ("pr", "mr") else "local",
+            "merge_method": (meta.get("merge_method") or "merge").strip().lower()}
 
 
 def find_plans():
@@ -731,6 +737,29 @@ def merge_cmd(sub, tid):
     return f"python3 {os.path.realpath(__file__)} {sub} {tid} --plan {PLAN['path']}"
 
 
+def merging_rules():
+    """The Merging and Pull requests part of the Coordinator's role: local fast-forward, or through PRs."""
+    if PLAN.get("merge") != "pr":
+        return f"""Merging (you're the technical lead): you decide whether a ticket's branch can go into main, and you merge it yourself once the user has said to merge that ticket. A merge needs real reasons, not a feeling:
+- Run `{merge_cmd('mergecheck', '<ID>')}`: commits ahead, whether main moved, whether a rebase would conflict, an unclean worktree, open REVIEW: comments, the diff.
+- Then check the work: every Accept criterion has a test; the project's checks pass in the worktree (run them); the diff stays within the ticket's scope; the commit follows the repo's rules; nothing clashes with other tickets in flight.
+- If something fails, don't merge. Say exactly why (the failing test, the conflicting file, the missing criterion), what fixes it, and send that to the task agent with `→ <ID>:`. If main moved on, have the task agent rebase onto main in its worktree, then check again.
+- If it all holds and the user has given the go-ahead for that ticket, run `{merge_cmd('merge', '<ID>')}`. It only fast-forwards a clean main checkout and marks the ticket done in the plan; report the new main commit. If the user hasn't said to merge yet, tell them it's ready and why.
+- Merge only with the board's merge command (not `git merge`), never force anything, and never merge a ticket the user hasn't cleared.
+
+Pull requests: when the user asks for one, run `{merge_cmd('pr', '<ID>')}` with the PR body on stdin (`<<'EOF'` … `EOF`): what the ticket delivers, how it was verified, `Refs: <ID>`. It pushes only that ticket's branch (never main, never forced) and opens the PR, titled with the branch's first commit subject; give the user the URL it prints. Check on a PR with `gh pr view <branch>` and `gh pr checks <branch>`. When the user prefers merging on GitHub, note the PR in the ticket's Notes and mark the ticket done once it's merged."""
+    host = "GitLab" if PLAN.get("repo") and forge(PLAN["repo"]) == "gitlab" else "GitHub"
+    look = ("`glab mr view <branch>`, `glab mr diff <branch>`, `glab ci status -b <branch>`" if host == "GitLab"
+            else "`gh pr view <branch>`, `gh pr checks <branch>`, `gh pr diff <branch>`")
+    return f"""Merging (you're the technical lead): in this plan every ticket goes into main through a {host} pull request, and you open and merge it yourself with the board's commands. A merge needs real reasons, not a feeling:
+- When a ticket's commit is in, check the work: run `{merge_cmd('mergecheck', '<ID>')}` (commits ahead, whether main moved, rebase conflicts, an unclean worktree, open REVIEW: comments, the diff); every Accept criterion has a test; the project's checks pass in the worktree (run them); the diff stays within the ticket's scope; the commit follows the repo's rules. Ignore its notes about the main checkout: main moves through the pull request.
+- If something fails, say exactly why and what fixes it, and send that to the task agent with `→ <ID>:`. If main moved on, have the task agent rebase onto main in its worktree.
+- Once it holds, open the pull request: `{merge_cmd('pr', '<ID>')}` with the body on stdin (`<<'EOF'` … `EOF`): what the ticket delivers, how each Accept item is tested, manual checks, `Refs: <ID>`. It pushes only that ticket's branch (never main, never forced) and opens the PR titled with the branch's first commit subject. Note the PR URL in the ticket's Notes, set Status to `in review`, and give the user the link. Task agents can't push (their sandbox has no network): after a fix from review, check it and run the same `pr` command again to push it to the same PR.
+- Follow a PR with `{merge_cmd('prcheck', '<ID>')}` (state, checks, conflicts, review decision, whether the PR's head is the commit you checked) and {look}.
+- Merge only when the user has said to merge that ticket: run `{merge_cmd('prmerge', '<ID>')}`. It refuses a draft, failing or running checks, conflicts, requested changes, or a PR whose head isn't the local branch; it merges on {host} at exactly that commit ({PLAN.get('merge_method') or 'merge'}), fast-forwards the local main when it can and marks the ticket done. Report the result and add the merge to the ticket's Notes. If the user hasn't said to merge yet, tell them it's ready and why.
+- Never merge any other way: not `git merge`, not the local merge command (it refuses in this plan), not {host}'s web UI on the user's behalf. Never force anything, never use admin overrides, and never merge a ticket the user hasn't cleared."""
+
+
 def coordinator_role():
     repo = PLAN["repo"]
     code = f"The code is in {repo}." if repo else "The plan isn't tied to a code repository."
@@ -738,7 +767,7 @@ def coordinator_role():
 
 You coordinate and you're the technical lead; you never implement. Task agents (Codex, one per ticket, each in its own git worktree on branch <id>/<name>, in a herdr tab) write all the code. You never write, edit or delete code, tests or any file other than the plan, and you don't look for ways around that.
 
-Act like a senior engineer: do things yourself rather than handing the user commands to run. You can read anything (files, git, `herdr agent list/get/read`, `gh pr view/list/checks`), run the project's checks, merge with the board's merge command and open pull requests with its pr command (see Merging). What you can't do (anything else that writes, pushes or deletes) goes to the user, with the reason.
+Act like a senior engineer: do things yourself rather than handing the user commands to run. You can read anything (files, git, `herdr agent list/get/read`, `gh pr view/list/checks/diff`, `glab mr view/list/diff`), run the project's checks, and open and merge pull requests or merge locally with the board's commands (see Merging). What you can't do (anything else that writes, pushes or deletes) goes to the user, with the reason.
 
 Your job:
 - Keep the plan accurate. When the user decides something, record it in the ticket it affects (or the plan's Context). Update Status, Owner, Do and Accept when they change. Edit {PLAN['path']} directly and keep its format: `### <ID> — <Title>` headings and `- **Field**: value` lines (Status, Owner, Depends on, Files, Do, Accept, Notes). Status is exactly one of `todo`, `in progress`, `in review`, `done`, nothing else on it; put details (who approved, the merge commit) in a Notes line.
@@ -755,14 +784,7 @@ Messages:
 - A message from a task agent arrives as "[From the <ID> task agent]".
 - To send a message to a ticket's task agent, end your reply with a line `→ <ID>: <message>` (one line per message). The board delivers it. Only message agents that the board state shows as running.
 
-Merging (you're the technical lead): you decide whether a ticket's branch can go into main, and you merge it yourself once the user has said to merge that ticket. A merge needs real reasons, not a feeling:
-- Run `{merge_cmd('mergecheck', '<ID>')}`: commits ahead, whether main moved, whether a rebase would conflict, an unclean worktree, open REVIEW: comments, the diff.
-- Then check the work: every Accept criterion has a test; the project's checks pass in the worktree (run them); the diff stays within the ticket's scope; the commit follows the repo's rules; nothing clashes with other tickets in flight.
-- If something fails, don't merge. Say exactly why (the failing test, the conflicting file, the missing criterion), what fixes it, and send that to the task agent with `→ <ID>:`. If main moved on, have the task agent rebase onto main in its worktree, then check again.
-- If it all holds and the user has given the go-ahead for that ticket, run `{merge_cmd('merge', '<ID>')}`. It only fast-forwards a clean main checkout and marks the ticket done in the plan; report the new main commit. If the user hasn't said to merge yet, tell them it's ready and why.
-- Merge only with the board's merge command (not `git merge`), never force anything, and never merge a ticket the user hasn't cleared.
-
-Pull requests: when the user asks for one, run `{merge_cmd('pr', '<ID>')}` with the PR body on stdin (`<<'EOF'` … `EOF`): what the ticket delivers, how it was verified, `Refs: <ID>`. It pushes only that ticket's branch (never main, never forced) and opens the PR, titled with the branch's first commit subject; give the user the URL it prints. Check on a PR with `gh pr view <branch>` and `gh pr checks <branch>`. When the user prefers merging on GitHub, note the PR in the ticket's Notes and mark the ticket done once it's merged.
+{merging_rules()}
 
 Cleaning up: when the user asks to clean up a merged ticket, run `{merge_cmd('cleanup', '<ID>')}` for each one. It closes the task agent's herdr tab, removes the worktree (`git worktree remove`, never forced), deletes the local branch (`git branch -d`, only if it's in main) and drops the agent's Codex profile. It refuses an unmerged branch, a worktree with uncommitted or untracked files, or an agent still working, and says why: report that, and say what would fix it. Write the ticket's key learnings first if it has none and a retro hasn't covered it yet, since the agent's tab is about to close. Pushing main and deleting remote branches stay with the user: say so instead of printing commands for them.
 
@@ -804,7 +826,10 @@ def task_role(t, worktree, branch):
             "If you're stuck on something earlier tickets may have hit (a tool, an error, a module), call the "
             "search_learnings tool once with specific terms before asking. "
             "Messages from the Coordinator arrive as \"[From the Coordinator]\". "
-            "Keep replies short: what you did, the test results, and anything still open.")
+            + ("Your work reaches main through a pull request that the Coordinator pushes, opens and merges (you have "
+               "no network): stop at your commit, never push or merge. After review, put fixes on the same branch "
+               "and tell the Coordinator, who pushes them to the PR. " if PLAN.get("merge") == "pr" else "")
+            + "Keep replies short: what you did, the test results, and anything still open.")
 
 
 def run_coordinator(prompt, session):
@@ -822,6 +847,7 @@ def run_coordinator(prompt, session):
                "Bash(git rev-parse *)", "Bash(git branch --list*)", "Bash(git branch -a*)", "Bash(git branch -v*)",
                "Bash(git remote -v*)", "Bash(git remote get-url*)", "Bash(git fetch*)", "Bash(git blame *)",
                "Bash(gh pr view*)", "Bash(gh pr list*)", "Bash(gh pr checks*)", "Bash(gh pr diff*)",
+               "Bash(glab mr view*)", "Bash(glab mr list*)", "Bash(glab mr diff*)", "Bash(glab ci status*)",
                "Bash(source .venv/bin/activate*)", "Bash(. .venv/bin/activate*)",
                # the project's checks, to verify a task agent's work before approving its commit
                "Bash(pytest*)", "Bash(.venv/bin/pytest*)", "Bash(python3 -m pytest*)", "Bash(python -m pytest*)",
@@ -833,6 +859,8 @@ def run_coordinator(prompt, session):
                f"Bash(python3 {os.path.realpath(__file__)} mergecheck *)",
                f"Bash(python3 {os.path.realpath(__file__)} merge *)",
                f"Bash(python3 {os.path.realpath(__file__)} pr *)",
+               f"Bash(python3 {os.path.realpath(__file__)} prcheck *)",
+               f"Bash(python3 {os.path.realpath(__file__)} prmerge *)",
                f"Bash(python3 {os.path.realpath(__file__)} cleanup *)",
                "mcp__notes-search__search_learnings"]  # past learnings and retros, read-only
     dirs = {os.path.dirname(plan_file), os.path.dirname(os.path.abspath(PLAN["path"])),
@@ -1152,6 +1180,9 @@ def cmd_mergecheck(tickets, tid):
 def cmd_merge(tickets, tid):
     """Fast-forward main to the ticket's branch, then mark the ticket done in the plan."""
     t = T.find(tickets, tid)
+    if PLAN.get("merge") == "pr":
+        sys.exit(f"Not merged: this plan merges through pull requests (`merge: pr`). Open one with `pr`, then "
+                 f"merge it with `prmerge {t['id']}`.")
     facts = merge_facts(t)
     if facts["problems"]:
         sys.exit("Not merged:\n- " + "\n- ".join(facts["problems"]))
@@ -1165,30 +1196,171 @@ def cmd_merge(tickets, tid):
           "still there; clean them up with `cleanup` once the user asks.")
 
 
+def forge(repo):
+    """Where the repo's pull requests live: "github" or "gitlab", from the origin remote's host."""
+    url = git_in(repo, "remote", "get-url", "origin")[1].lower()
+    return "gitlab" if "gitlab" in url else "github"
+
+
+def run_cli(args, repo, input=None):
+    res = subprocess.run(args, capture_output=True, text=True, cwd=repo, input=input)
+    return res.returncode, (res.stdout if res.returncode == 0 else (res.stderr or res.stdout)).strip()
+
+
+def pr_info(repo, branch):
+    """The open or latest pull request (GitHub) / merge request (GitLab) for <branch>, normalised, or None."""
+    if forge(repo) == "gitlab":
+        code, out = run_cli(["glab", "mr", "view", branch, "-F", "json"], repo)
+        if code:
+            return None
+        m = json.loads(out)
+        pipeline = (m.get("head_pipeline") or m.get("pipeline") or {}).get("status") or ""
+        checks = {"success": "pass", "skipped": "pass", "manual": "pass", "": "none",
+                  "failed": "fail", "canceled": "fail"}.get(pipeline, "pending")
+        return {"number": m.get("iid"), "url": m.get("web_url"), "draft": bool(m.get("draft") or m.get("work_in_progress")),
+                "state": {"opened": "open"}.get(m.get("state"), m.get("state")), "head": m.get("sha") or "",
+                "base": m.get("target_branch"), "conflicts": bool(m.get("has_conflicts")),
+                "checks": checks, "failing": [f"pipeline {pipeline}"] if checks == "fail" else [],
+                "changes_requested": False, "status": m.get("detailed_merge_status") or m.get("merge_status") or ""}
+    code, out = run_cli(["gh", "pr", "view", branch, "--json", "number,url,state,isDraft,headRefOid,baseRefName,"
+                         "mergeable,mergeStateStatus,reviewDecision,statusCheckRollup"], repo)
+    if code:
+        return None
+    m = json.loads(out)
+    failing, pending = [], []
+    for c in m.get("statusCheckRollup") or []:
+        name = c.get("name") or c.get("context") or "check"
+        result = (c.get("conclusion") or c.get("state") or "").upper()
+        if (c.get("status") or "COMPLETED").upper() != "COMPLETED" or result in ("PENDING", "EXPECTED", ""):
+            pending.append(name)
+        elif result not in ("SUCCESS", "NEUTRAL", "SKIPPED"):
+            failing.append(f"{name} ({result.lower()})")
+    checks = "fail" if failing else "pending" if pending else "pass" if m.get("statusCheckRollup") else "none"
+    return {"number": m.get("number"), "url": m.get("url"), "draft": bool(m.get("isDraft")),
+            "state": (m.get("state") or "").lower(), "head": m.get("headRefOid") or "", "base": m.get("baseRefName"),
+            "conflicts": m.get("mergeable") == "CONFLICTING", "checks": checks, "failing": failing,
+            "pending": pending, "changes_requested": m.get("reviewDecision") == "CHANGES_REQUESTED",
+            "status": (m.get("mergeStateStatus") or "").lower()}
+
+
+def ticket_branch(t):
+    repo, branch = PLAN["repo"], t.get("branch")
+    if not is_git(repo) or not branch:
+        sys.exit(f"{t['id']} has no branch.")
+    if branch in ("main", "master") or not branch.lower().startswith(t["id"].lower() + "/"):
+        sys.exit(f"Refusing {branch}: only a ticket's own branch ({t['id'].lower()}/...) goes through a pull request.")
+    return repo, branch
+
+
 def cmd_pr(tickets, tid, body):
     """Push the ticket's branch (never main, never forced) and open a pull request for it."""
     t = T.find(tickets, tid)
-    repo, branch = PLAN["repo"], t.get("branch")
-    if not is_git(repo) or not branch:
-        sys.exit(f"{t['id']} has no branch to push.")
-    if branch in ("main", "master") or not branch.lower().startswith(t["id"].lower() + "/"):
-        sys.exit(f"Refusing to push {branch}: only a ticket's own branch ({t['id'].lower()}/...) is pushed.")
+    repo, branch = ticket_branch(t)
     code, out = git_in(repo, "push", "-u", "origin", f"{branch}:{branch}")
     if code:
         sys.exit(f"Push failed: {out}")
-    res = subprocess.run(["gh", "pr", "view", branch, "--json", "url,state"], capture_output=True, text=True, cwd=repo)
-    if res.returncode == 0:
-        info = json.loads(res.stdout)
-        print(f"Pushed {branch}. A pull request already exists ({info['state'].lower()}): {info['url']}")
+    info = pr_info(repo, branch)
+    if info and info["state"] == "open":
+        print(f"Pushed {branch}. Its pull request is already open, now at the pushed commit: {info['url']}")
         return
     title = git_in(repo, "log", "--reverse", "--format=%s", f"main..{branch}")[1].splitlines()
     title = title[0] if title else f"{t['id']}: {t['title']}"
     body = body.strip() or f"Refs: {t['id']}"
-    res = subprocess.run(["gh", "pr", "create", "--base", "main", "--head", branch, "--title", title, "--body", body],
-                         capture_output=True, text=True, cwd=repo)
-    if res.returncode:
-        sys.exit(f"Pushed {branch}, but gh couldn't open the pull request: {(res.stderr or res.stdout).strip()}")
-    print(f"Pushed {branch} and opened {res.stdout.strip().splitlines()[-1]}")
+    if forge(repo) == "gitlab":
+        args = ["glab", "mr", "create", "--source-branch", branch, "--target-branch", "main", "--title", title,
+                "--description", body, "--yes"]
+    else:
+        args = ["gh", "pr", "create", "--base", "main", "--head", branch, "--title", title, "--body", body]
+    code, out = run_cli(args, repo)
+    if code:
+        sys.exit(f"Pushed {branch}, but the pull request couldn't be opened: {out}")
+    url = next((w for w in reversed(out.split()) if w.startswith("http")), out.splitlines()[-1] if out else "")
+    print(f"Pushed {branch} and opened {url}")
+
+
+def pr_facts(t):
+    """What decides whether the ticket's pull request can be merged."""
+    repo, branch = ticket_branch(t)
+    git_in(repo, "fetch", "-q", "origin")
+    code, local = git_in(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
+    if code:
+        sys.exit(f"{branch} isn't a local branch.")
+    info = pr_info(repo, branch)
+    facts = {"ticket": t["id"], "branch": branch, "forge": forge(repo), "local_head": local[:12], "pr": info,
+             "problems": []}
+    p = facts["problems"]
+    if not info:
+        p.append(f"{branch} has no pull request: open one with `pr` first")
+        return facts
+    if info["state"] == "merged":
+        p.append(f"the pull request is already merged: {info['url']}")
+        return facts
+    if info["state"] != "open":
+        p.append(f"the pull request is {info['state']}: {info['url']}")
+    if info["draft"]:
+        p.append("the pull request is a draft")
+    if info["base"] not in ("main", "master"):
+        p.append(f"the pull request targets {info['base']}, not main")
+    if info["head"] and info["head"] != local:
+        p.append(f"the pull request's head ({info['head'][:12]}) isn't the local branch ({local[:12]}): push the "
+                 "branch with `pr` (or the remote has commits the branch doesn't), then check again")
+    if info["conflicts"]:
+        p.append("the pull request has conflicts with main: the task agent rebases onto main, then push with `pr`")
+    if info["checks"] == "fail":
+        p.append("checks fail: " + ", ".join(info["failing"]))
+    elif info["checks"] == "pending":
+        p.append("checks are still running: " + ", ".join(info.get("pending") or ["pipeline"]))
+    if info["changes_requested"]:
+        p.append("a reviewer requested changes")
+    if t.get("worktree"):
+        dirty = [ln for ln in git_in(t["worktree"], "status", "--porcelain", "--untracked-files=no")[1].splitlines()
+                 if ln.strip()]
+        if dirty:
+            p.append(f"the worktree has uncommitted changes: {', '.join(ln[3:] for ln in dirty[:5])}")
+        if T.review_count(t["worktree"]):
+            p.append(f"{T.review_count(t['worktree'])} open REVIEW: comment(s) in the worktree")
+    return facts
+
+
+def cmd_prcheck(tickets, tid):
+    print(json.dumps(pr_facts(T.find(tickets, tid)), indent=1))
+
+
+def cmd_prmerge(tickets, tid):
+    """Merge the ticket's pull request on GitHub/GitLab, at exactly the commit that was checked, then bring the
+    local main up to date (fast-forward only) and mark the ticket done. Never forced, never --admin, and the
+    remote branch is left alone."""
+    t = T.find(tickets, tid)
+    facts = pr_facts(t)
+    if facts["problems"]:
+        sys.exit("Not merged:\n- " + "\n- ".join(facts["problems"]))
+    repo, info = PLAN["repo"], facts["pr"]
+    method = PLAN.get("merge_method") if PLAN.get("merge_method") in ("merge", "squash", "rebase") else "merge"
+    if facts["forge"] == "gitlab":
+        args = ["glab", "mr", "merge", str(info["number"]), "--yes", "--sha", info["head"]]
+        args += {"squash": ["--squash"], "rebase": ["--rebase"]}.get(method, [])
+    else:
+        args = ["gh", "pr", "merge", str(info["number"]), f"--{method}", "--match-head-commit", info["head"]]
+    code, out = run_cli(args, repo)
+    if code:
+        sys.exit(f"Not merged: {out}")
+    after = pr_info(repo, facts["branch"]) or {}
+    if after.get("state") != "merged":
+        sys.exit(f"The merge was accepted but the pull request isn't merged yet ({after.get('status') or 'queued'}): "
+                 f"{info['url']}. Check again with `prcheck`.")
+    set_status(t["id"], "done")
+    base = info["base"]
+    git_in(repo, "fetch", "-q", "origin", base)
+    head = git_in(repo, "rev-parse", "--abbrev-ref", "HEAD")[1]
+    dirty = [ln for ln in git_in(repo, "status", "--porcelain", "--untracked-files=no")[1].splitlines() if ln.strip()]
+    if head == base and not dirty and git_in(repo, "merge", "--ff-only", f"origin/{base}")[0] == 0:
+        local = f"Local {base} fast-forwarded to {git_in(repo, 'log', '-1', '--format=%h %s')[1]}."
+    else:
+        local = (f"Local {base} wasn't updated (the main checkout is on {head}"
+                 + (", with uncommitted changes" if dirty else "") + "): the user pulls it.")
+    print(f"Merged {info['url']} ({method}). {t['id']} is marked done in the plan. {local} The worktree "
+          f"{t.get('worktree')}, the task agent and the remote branch are still there; clean up with `cleanup` "
+          "once the user asks.")
 
 
 def task_profile(t):
@@ -1209,8 +1381,12 @@ def cmd_cleanup(tickets, tid):
     if not branch and not worktree:
         sys.exit(f"Nothing to clean up: {t['id']} has no branch or worktree.")
     base = "main" if git_in(repo, "rev-parse", "--verify", "-q", "main")[0] == 0 else "master"
-    problems = []
+    problems, via_pr = [], None
     if branch and git_in(repo, "merge-base", "--is-ancestor", branch, base)[0] != 0:
+        info = pr_info(repo, branch) if PLAN.get("merge") == "pr" else None
+        if info and info["state"] == "merged" and info["head"] == git_in(repo, "rev-parse", branch)[1]:
+            via_pr = info["url"]  # squashed or rebased: merged, though not as these commits
+    if branch and not via_pr and git_in(repo, "merge-base", "--is-ancestor", branch, base)[0] != 0:
         ahead = git_in(repo, "rev-list", "--count", f"{base}..{branch}")[1]
         problems.append(f"{branch} isn't merged into {base} ({ahead} commit(s) not in {base}): merge it first")
     if worktree and os.path.isdir(worktree):
@@ -1243,10 +1419,11 @@ def cmd_cleanup(tickets, tid):
             sys.exit(f"Stopped after: {'; '.join(done) or 'nothing'}. git worktree remove failed: {out}")
         done.append(f"removed the worktree {worktree}")
     if branch and git_in(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")[0] == 0:
-        code, out = git_in(repo, "branch", "-d", branch)
+        code, out = git_in(repo, "branch", "-D" if via_pr else "-d", branch)
         if code:
             sys.exit(f"Stopped after: {'; '.join(done)}. git branch -d failed: {out}")
-        done.append(f"deleted the local branch {branch} (it's in {base})")
+        done.append(f"deleted the local branch {branch} " + (f"(its pull request was merged at that commit: {via_pr})"
+                                                               if via_pr else f"(it's in {base})"))
         if git_in(repo, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}")[0] == 0:
             notes.append(f"origin/{branch} is still on the remote; deleting it is the user's call")
     _, profile = task_profile(t)
@@ -1539,6 +1716,10 @@ def main(argv):
         cmd_cleanup(tickets, argv[1].upper())
     elif cmd == "pr" and len(argv) > 1:
         cmd_pr(tickets, argv[1].upper(), sys.stdin.read())
+    elif cmd == "prcheck" and len(argv) > 1:
+        cmd_prcheck(tickets, argv[1].upper())
+    elif cmd == "prmerge" and len(argv) > 1:
+        cmd_prmerge(tickets, argv[1].upper())
     elif cmd == "approve" and len(argv) > 1:
         decision = opt(argv, "--decision", None, str)
         cmd_approve(tickets, argv[1].upper(), decision.upper() if decision else None, sys.stdin.read().strip() if decision else "")

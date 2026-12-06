@@ -77,6 +77,7 @@ One or two sentences: what's true when the plan is done.
 - Between `---` lines at the very top.
 - `title` is required.
 - `repo` is the absolute or `~` path of the code the plan is about. With it, the board's agent reads that code when analysing tickets, and git branches named `t<n>/<name>` show tickets as in progress or in review. Leave `repo` out for plans that aren't about one codebase.
+- `merge: pr`, only when the user wants every ticket to reach main through a pull request (GitHub, or a GitLab merge request): the board's Coordinator then opens and merges the PRs itself, after the user says merge, instead of fast-forwarding main locally. `merge_method:` `merge` (the default), `squash` or `rebase` picks how the PR is merged.
 
 **Ticket headings**
 - Exactly `### <ID> — <Title>`, with an em dash.
