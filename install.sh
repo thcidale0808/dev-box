@@ -47,6 +47,7 @@ link lazygit-review  "$HOME/.config/lazygit-review"
 link tickets         "$HOME/.config/tickets"
 link prs             "$HOME/.config/prs"
 link research        "$HOME/.config/research"
+link data            "$HOME/.config/data"
 link delta           "$HOME/.config/delta"
 link bat             "$HOME/.config/bat"
 link herdr/config.toml "$HOME/.config/herdr/config.toml"   # the folder also holds herdr's sessions
@@ -78,7 +79,21 @@ else
   echo "    already there"
 fi
 
-mkdir -p "$HOME/notes/reviews" "$HOME/notes/plans" "$HOME/notes/pr-reviews" "$HOME/notes/research"
+say "Notebooks in Neovim (jupytext, molten): ~/.local/share/nvim-jupyter-venv and the python3-nvim kernel"
+NB="$HOME/.local/share/nvim-jupyter-venv"
+if [ ! -x "$NB/bin/python" ]; then
+  python3 -m venv "$NB"
+  "$NB/bin/pip" install --quiet pynvim jupyter_client ipykernel jupytext nbformat pyperclip pillow cairosvg \
+    matplotlib pandas plotly clickhouse-connect
+  "$NB/bin/python" -m ipykernel install --user --name python3-nvim --display-name "Python 3 (nvim)" >/dev/null
+  echo "    created $NB"
+else
+  echo "    already there"
+fi
+mkdir -p "$HOME/Library/Jupyter/runtime"   # where kernels write their connection files
+nvim --headless "+Lazy! install" "+Lazy! load molten-nvim" "+UpdateRemotePlugins" +qa >/dev/null 2>&1 || true
+
+mkdir -p "$HOME/notes/reviews" "$HOME/notes/plans" "$HOME/notes/pr-reviews" "$HOME/notes/research" "$HOME/notes/data"
 
 say "Past-learnings search (MCP server notes-search) for Claude Code and Codex"
 SEARCH=(python3 "$HOME/.config/tickets/notes_search.py" serve)

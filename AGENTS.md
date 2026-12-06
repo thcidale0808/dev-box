@@ -84,6 +84,12 @@ ls -la ~/.claude/skills/research ~/.codex/skills/research ~/notes/research
 python3 ~/.config/research/research.py list                     # JSON list of research (an empty list is fine)
 nvim --headless "+lua require('research_board'); print('research board ok')" +qa 2>&1   # expect "research board ok"
 
+# Data board and notebooks
+python3 ~/.config/data/data.py list                             # JSON (an empty list is fine)
+nvim --headless "+lua require('data_board'); print('data board ok')" +qa 2>&1   # expect "data board ok"
+~/.local/share/nvim-jupyter-venv/bin/jupytext --version        # the notebook venv exists
+grep -c molten ~/.local/share/nvim/rplugin.vim                 # molten is registered (non-zero)
+
 # PR review board: the skill is linked for both agents, and the backend runs
 ls -la ~/.claude/skills/pr-review ~/.codex/skills/pr-review ~/notes/pr-reviews
 python3 ~/.config/prs/pr_review.py list                        # JSON list of reviews (an empty list is fine)

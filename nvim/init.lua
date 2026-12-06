@@ -219,6 +219,8 @@ require("lazy").setup({
       vim.keymap.set("n", "<leader>fp", function() require("pr_board").open() end, { desc = "PR review board" })
       -- research an idea into a plan, from ~/notes/research (lua/research_board.lua, the research skill)
       vim.keymap.set("n", "<leader>fr", function() require("research_board").open() end, { desc = "Research board" })
+      -- investigate data in ClickHouse with an analyst agent, from ~/notes/data (lua/data_board.lua)
+      vim.keymap.set("n", "<leader>fd", function() require("data_board").open() end, { desc = "Data board" })
     end,
   },
 
@@ -339,4 +341,7 @@ require("lazy").setup({
       end, { desc = "Create git worktree" })
     end,
   },
+
+  -- Notebooks: .ipynb as Python with `# %%` cells, run in a Jupyter kernel (Space r…); lua/plugins/notebook.lua
+  { import = "plugins.notebook" },
 })

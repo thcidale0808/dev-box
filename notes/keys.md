@@ -77,6 +77,36 @@ First pick a research from `~/notes/research/`, or `＋ New research…`. Top: t
 | `e` / `N` | Edit `research.md` / browse the researcher's notes |
 | `r` / `p` / `?` / `q` | Reload / switch research / keys / close |
 
+## Data board (`Space fd`)
+
+Pick an investigation from `~/notes/data/`, start one with your question, or add a ClickHouse connection (the first time it asks for one; saved in `~/.config/data-board/connections.toml`). Left: question, answer, findings, hypotheses; the schema. Middle: the queries; the selected one's result, with a text chart above the table. Right: the analyst.
+
+| Keys | Action |
+|---|---|
+| `Enter` | On a finding or hypothesis: show its query · on a query: its result |
+| `c` / `a` / `w` | Message the analyst / ask about what's under the cursor / why? (the evidence for a finding) |
+| `n` / `N` | Write a query yourself / start from the selected one: `:w` runs it (read-only) and adds it as the next `Q`, marked ◆ (`q` closes without running) |
+| `e` / `R` | Edit the query (`:w` saves and reruns it in place; you're told which findings cite it) / run it again (also approves a held-back big scan) |
+| `S` | Show all of the query's SQL |
+| `v` / `C` | Chart in the browser / next text chart (auto, bars, lines, none) |
+| `s` / `K` / `E` | Refresh the schema / the database's knowledge file / edit investigation.md |
+| `x` | Export as a notebook (opens it; `Space ri` starts the kernel) |
+| `z` / `1`–`5` / `Tab` | Zoom / jump to a pane / next pane |
+| `p` / `r` / `?` / `q` | Another investigation / reload / keys / close |
+
+## Notebooks (`.ipynb`)
+
+| Keys | Action |
+|---|---|
+| `Space ri` / `Space rk` | Start the notebook's kernel / pick another |
+| `Space rr` | Run the cell (in visual mode: the selection) |
+| `Space rn` / `Space ra` / `Space rl` | Run the cell and go to the next / run all / run the line |
+| `]]` / `[[` / `Space rc` | Next / previous cell / new cell below |
+| `Space ro` / `Space rh` / `Space rd` | Open the cell's output / hide output / delete it |
+| `Space rp` | Open the plot in a viewer |
+| `Space rx` / `Space rR` | Interrupt / restart the kernel |
+| `Space rN` / `Space rI` | New notebook / can this terminal show images? |
+
 ## PR review board (`Space fp`)
 
 First pick a review: the folders in `~/notes/pr-reviews/`, written by the `pr-review` skill (give Claude Code or Codex a PR URL and ask for a review). No reviews means no board.

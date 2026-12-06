@@ -12,7 +12,8 @@ brew "node"          # needed by pyright
 brew "pyright"       # Neovim: Python language server
 brew "ruff"          # Neovim: Python format on save
 brew "gh"
-brew "glab"                 # GitLab CLI: the pr-review skill and board use it for merge requests
+brew "glab"
+brew "imagemagick"          # Neovim notebooks: draws plots inline (image.nvim), where the terminal allows                 # GitLab CLI: the pr-review skill and board use it for merge requests
 
 cask "ghostty"       # terminal (bundles a Nerd Font for the icons)
 cask "codex"         # the agent the review chat talks to

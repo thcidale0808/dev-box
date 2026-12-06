@@ -1,6 +1,6 @@
 # dev-box
 
-My macOS dev setup: Neovim, lazygit with a code-review workflow for AI agents, an agentic research board that turns ideas into plans, an agentic ticket board, an agentic PR review board, and the terminal tools around them.
+My macOS dev setup: Neovim, lazygit with a code-review workflow for AI agents, an agentic research board that turns ideas into plans, an agentic data board for ClickHouse, notebooks in Neovim, an agentic ticket board, an agentic PR review board, and the terminal tools around them.
 
 ## Install on a new Mac
 
@@ -41,13 +41,14 @@ Running it again is safe. Use `./install.sh --no-brew` to skip Homebrew.
 | `prs/` | `~/.config/prs` | `pr_review.py`: the PR review board's backend (review folders, checkout into a review worktree, the expert chat) and the skill's helper |
 | `research/` | `~/.config/research` | `research.py`: the research board's backend (research folders, the researcher chat, signing off into a plan) and the skill's helper |
 | `skills/research/` | `~/.claude/skills/research`, `~/.codex/skills/research` | Skill for Claude Code and Codex: researches an idea online and in your code and notes, grills you one question at a time, and drafts the tickets in `~/notes/research/<slug>/research.md` |
+| `data/` | `~/.config/data` | `data.py`: the data board's backend (read-only ClickHouse queries over HTTP with limits, saved with their results, charts, notebook export, the analyst chat) |
 | `skills/pr-review/` | `~/.claude/skills/pr-review`, `~/.codex/skills/pr-review` | Skill for Claude Code and Codex: analyses a GitHub PR or GitLab MR from its URL and writes `~/notes/pr-reviews/<owner>-<repo>-<n>/review.md` for the PR review board |
 
 Everything except the lazygit config is a symlink into this repo. Editing either side changes the same file: commit here to keep it.
 
 **lazygit is the exception.** Its config can't use `~` or `$HOME` in its menu conditions, so the repo holds a template with `@HOME@`. Edit `lazygit/config.yml` here, then run `./install.sh --no-brew` to write it.
 
-Plans (`~/notes/plans/`), research (`~/notes/research/`), PR reviews (`~/notes/pr-reviews/`), review logs (`~/notes/reviews/<repo>/`) and ticket analyses and chats (`~/notes/tickets/<plan>/`) aren't part of this repo.
+Plans (`~/notes/plans/`), research (`~/notes/research/`), data investigations (`~/notes/data/`), PR reviews (`~/notes/pr-reviews/`), review logs (`~/notes/reviews/<repo>/`) and ticket analyses and chats (`~/notes/tickets/<plan>/`) aren't part of this repo.
 
 ## Ticket board
 
@@ -71,6 +72,21 @@ From an idea to a plan the ticket board can run.
 5. `S` signs off: the tasks become a plan in `~/notes/plans/<slug>.md` in the ticket board's format (Goal; Context from the problem, solution and decisions; the tickets), checked by the ticket board, which it can open straight away (`T`).
 
 Everything stays in `~/notes/research/<slug>/`: `research.md`, `chat.md` and the researcher's longer `notes/`. The researcher only writes there. It never changes code, never posts anything, and never signs off for you. A long research run carries on if you close the board.
+
+## Data board
+
+Investigate a question in ClickHouse with an analyst agent, and see the reasoning, not just the answer.
+
+1. In Neovim, `Space fd`. The first time, it asks for a ClickHouse connection (name, URL, user, password, database), tests it and saves it in `~/.config/data-board/connections.toml`, readable only by you; `＋ Add a connection…` in the list adds more. Environment variables work too (`CLICKHOUSE_URL`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`, `CLICKHOUSE_DATABASE`). Use a read-only ClickHouse user if you can.
+2. Pick an investigation, or start one with your question.
+3. The analyst (Claude Code) reads the schema and what's known about the database, checks the data, states hypotheses, and tests them with queries. Every finding cites its queries (`[Q4]`), and every query is saved with its purpose and result.
+4. The board shows the question, answer, findings and hypotheses (✓ supported, ✗ refuted, ? testing); the schema; the queries; the selected query's result with a text chart (sparklines per group on one scale, bars); and the chat. `Enter` on a finding shows its query; `w` asks why; `e` edits a query and `R` reruns it; `v` opens a real chart (Vega-Lite) in the browser; `x` exports the investigation as a notebook.
+
+Queries are read-only (`readonly=1`, one statement, no writes) with limits on time, result rows and bytes read. A query that would scan more than `DATA_MAX_READ_ROWS` rows (2 billion by default) is held back until you approve it with `R`. Everything stays in `~/notes/data/<slug>/`; what's learned about each database (table meanings, gotchas) is kept in `~/notes/data/_knowledge/` for the next investigation.
+
+## Notebooks
+
+Open a `.ipynb` in Neovim and it shows as Python with `# %%` cells (jupytext). `Space ri` starts its Jupyter kernel and `Space rr` runs the cell, with the output under it (molten); outputs are saved back into the `.ipynb`. Plots draw inline where the terminal allows it (Ghostty, outside herdr; `Space rI` explains how to check inside herdr), otherwise they open in a viewer. The kernel's packages live in `~/.local/share/nvim-jupyter-venv` (pandas, matplotlib, plotly, clickhouse-connect); register a project's own with `.venv/bin/python -m ipykernel install --user --name <project>`.
 
 ## PR review board
 
